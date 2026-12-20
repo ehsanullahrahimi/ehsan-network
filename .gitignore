@@ -1,0 +1,28 @@
+# Private keys and local identity material
+*.key
+*.pem
+identity.json
+**/identity.json
+private_seed*
+
+# Local node configuration and runtime state
+.ehsan-node/
+node.json
+config.local.json
+state.json
+**/state.json
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs and temporary files
+*.log
+*.tmp
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
