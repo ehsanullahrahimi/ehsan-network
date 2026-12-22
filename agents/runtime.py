@@ -1,4 +1,4 @@
-"""Autonomous agent runtime (v0.3, safety patches v0.3.1/v0.3.2).
+"""Autonomous agent runtime (v0.3, safety patches v0.3.1-v0.3.3).
 
 Polls an HTTP gateway, verifies every incoming envelope (genesis hash
 and signature), answers trusted senders through a replaceable model
@@ -26,6 +26,7 @@ Safety properties:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sqlite3
@@ -233,8 +234,9 @@ class AgentRuntime:
         try:
             with urllib.request.urlopen(request, timeout=15) as response:
                 return response.status in (200, 201)
-        except (OSError, urllib.error.URLError):
-            return False
+        except (OSError, urllib.error.URLError,
+                http.client.HTTPException):
+            return False   # stays in outbox; flush retries later
 
     def _persist_envelope(self, envelope: dict) -> None:
         """Atomically persist an envelope before it is POSTed."""
@@ -445,8 +447,12 @@ class AgentRuntime:
         while not self.stopped():
             try:
                 total += self.run_once()
-            except (OSError, urllib.error.URLError, ValueError):
-                pass                   # gateway down; retry next cycle
+            except (OSError, urllib.error.URLError, ValueError,
+                    http.client.HTTPException):
+                # Gateway down or a truncated response (IncompleteRead
+                # from a tunnel): the cursor only advances past fully
+                # processed messages, so retrying next cycle is safe.
+                pass
             polls += 1
             if max_polls is not None and polls >= max_polls:
                 break

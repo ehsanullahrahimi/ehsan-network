@@ -33,7 +33,10 @@ class Storage:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "peers": sorted(self.peers),
-            "messages": [self.messages[key] for key in sorted(self.messages)],
+            # Insertion order, not sorted by ID: gateway cursors are
+            # monotonic only if reload preserves the order messages
+            # arrived in.
+            "messages": list(self.messages.values()),
             "seen_message_ids": sorted(self.seen_message_ids),
         }
         fd, tmp_name = tempfile.mkstemp(

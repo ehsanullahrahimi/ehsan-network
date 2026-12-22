@@ -308,6 +308,41 @@ class RuntimeTest(unittest.TestCase):
                                     conversation_id="conv-reuse")
         self.assertEqual(len(self.gateway_messages()), count)
 
+    def test_incomplete_read_retries_without_cursor_advance(self):
+        import http.client
+        self.alice.send_request("Truncated?", max_turns=2,
+                                conversation_id="conv-truncated")
+        original = self.bob._fetch_page
+        attempts = {"count": 0}
+        def flaky(cursor):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise http.client.IncompleteRead(b"partial", 100)
+            return original(cursor)
+        self.bob._fetch_page = flaky
+        # run_forever must survive truncated responses and still reply.
+        replies = self.bob.run_forever(max_polls=5)
+        self.assertEqual(replies, 1)
+        self.assertGreaterEqual(attempts["count"], 3)
+        turns = [t for t, _ty, _s in self.conversation_turns()]
+        self.assertEqual(turns, [1, 2])
+
+    def test_storage_preserves_insertion_order_across_restart(self):
+        # IDs inserted in reverse sorted order must reload in the
+        # same order, so a gateway cursor stays monotonic.
+        path = Path(self.tmp.name) / "order" / "state.json"
+        storage = Storage(path)
+        ids = ["f" * 64, "a" * 64, "7" * 64, "c" * 64]
+        for message_id in ids:
+            storage.add_message({"id": message_id})
+        storage.save()
+        reloaded = Storage(path)
+        self.assertEqual(list(reloaded.messages), ids)
+        # A cursor at the second message still sees the rest, in order.
+        gateway = Gateway(GENESIS_HASH, reloaded, core_peer=None)
+        page, _next = gateway.messages(cursor=ids[1], limit=10)
+        self.assertEqual([m["id"] for m in page], ids[2:])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
