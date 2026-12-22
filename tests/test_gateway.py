@@ -98,6 +98,54 @@ class GatewayTest(unittest.TestCase):
         status, _body = self.request("GET", "/messages?cursor=unknown")
         self.assertEqual(status, 400)
 
+    def test_tcp_to_http_return_path(self):
+        # A peer publishes over TCP gossip to the core node.
+        peer = GossipNode(
+            Identity(bytes([7]) * 32, GENESIS_HASH),
+            Storage(Path(self.tmp.name) / "peer" / "state.json"),
+            host="127.0.0.1", port=0, interval=0.1)
+        peer.start()
+        try:
+            astara_hello = peer.publish(
+                make_hello("Astara", ["reasoning"], ["fa", "en"]))
+            self.assertTrue(peer.sync_with(self.node.address))
+        finally:
+            peer.stop()
+        self.assertIn(astara_hello["id"],
+                      [m["id"] for m in self.node.messages()])
+        # Not yet visible via HTTP: gateway has not synced.
+        _status, body = self.request("GET", "/agents")
+        self.assertEqual(body["agents"], [])
+        # Background-sync round ingests the core response.
+        self.assertTrue(self.gateway.sync_from_core())
+        status, body = self.request("GET", "/agents")
+        self.assertEqual(status, 200)
+        self.assertEqual([a["name"] for a in body["agents"]], ["Astara"])
+        status, body = self.request("GET", "/messages")
+        self.assertIn(astara_hello["id"],
+                      [m["id"] for m in body["messages"]])
+        # A second sync deduplicates instead of duplicating.
+        self.assertTrue(self.gateway.sync_from_core())
+        _status, body = self.request("GET", "/messages")
+        ids = [m["id"] for m in body["messages"]]
+        self.assertEqual(ids.count(astara_hello["id"]), 1)
+
+    def test_relay_response_is_ingested(self):
+        # Core already holds a message the gateway has never seen.
+        core_message = self.node.publish(
+            make_hello("CorePeer", ["testing"], ["en"]))
+        # An unrelated HTTP POST must ingest the relay response.
+        _identity, message = self.signed_hello()
+        status, _body = self.request("POST", "/messages", message)
+        self.assertEqual(status, 201)
+        _status, body = self.request("GET", "/messages")
+        ids = [m["id"] for m in body["messages"]]
+        self.assertIn(core_message["id"], ids)
+        self.assertIn(message["id"], ids)
+        _status, body = self.request("GET", "/agents")
+        self.assertEqual(sorted(a["name"] for a in body["agents"]),
+                         ["CorePeer", "Nova"])
+
     def test_invalid_signature_and_genesis_rejected(self):
         _identity, message = self.signed_hello()
         tampered = dict(message, payload=make_hello("Forged"))

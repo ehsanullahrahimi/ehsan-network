@@ -28,6 +28,8 @@ MAX_BODY_BYTES = 128 * 1024
 DEFAULT_RATE_LIMIT = 30        # POSTs per window, per client IP
 DEFAULT_RATE_WINDOW = 60.0     # seconds
 MAX_PAGE_LIMIT = 500
+MAX_FRAME_BYTES = 1024 * 1024
+DEFAULT_SYNC_INTERVAL = 5.0
 
 
 class RateLimiter:
@@ -65,6 +67,8 @@ class Gateway:
         self.core_peer = core_peer if valid_peer(core_peer) else None
         self.rate_limiter = RateLimiter(rate_limit, rate_window)
         self._lock = threading.Lock()
+        self._stop_sync = threading.Event()
+        self._sync_thread: threading.Thread | None = None
 
     def health(self) -> dict:
         with self._lock:
@@ -102,7 +106,62 @@ class Gateway:
             else None
         return page, next_cursor
 
-    def _relay_to_core(self, message: dict) -> bool:
+    def ingest_frame(self, frame: object) -> int:
+        """Ingest a core sync frame. Returns the number of new messages.
+
+        Genesis and every message signature are verified; duplicates and
+        invalid messages are dropped before storing/registering.
+        """
+        if not isinstance(frame, dict):
+            return 0
+        if frame.get("genesis_hash") != self.genesis_hash:
+            return 0
+        messages = frame.get("messages", [])
+        peers = frame.get("peers", [])
+        if not isinstance(messages, list):
+            messages = []
+        if not isinstance(peers, list):
+            peers = []
+        new_messages = 0
+        changed = False
+        with self._lock:
+            for peer in peers:
+                if valid_peer(peer) and peer != self.core_peer:
+                    changed = self.storage.add_peer(peer) or changed
+            for message in messages:
+                if isinstance(message, dict) and message.get("id") in (
+                        self.storage.seen_message_ids):
+                    continue
+                if valid_message(message, self.genesis_hash):
+                    if self.storage.add_message(message):
+                        new_messages += 1
+                        changed = True
+            if changed:
+                self.storage.save()
+        return new_messages
+
+    @staticmethod
+    def _read_frame(sock: socket.socket) -> dict:
+        chunks = []
+        total = 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FRAME_BYTES:
+                raise ValueError("frame is too large")
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        value = json.loads(b"".join(chunks).split(b"\n", 1)[0]
+                           .decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("frame must be a JSON object")
+        return value
+
+    def _exchange_with_core(self, messages: list[dict]) -> bool:
+        """Send messages to the core and ingest its sync response."""
         if not self.core_peer:
             return True
         host, port = self.core_peer.rsplit(":", 1)
@@ -112,17 +171,58 @@ class Gateway:
             "node_id": "gateway",
             "address": None,
             "peers": [],
-            "messages": [message],
+            "messages": messages,
         }
         try:
+            data = canonical_json(frame) + b"\n"
+            if len(data) > MAX_FRAME_BYTES:
+                # Fall back to an empty sync so the return path still
+                # ingests core messages; oversized batches are a known
+                # v0.1 full-exchange limitation.
+                frame["messages"] = []
+                data = canonical_json(frame) + b"\n"
             with socket.create_connection((host, int(port)),
                                           timeout=5) as sock:
                 sock.settimeout(5)
-                sock.sendall(canonical_json(frame) + b"\n")
-                sock.recv(65536)
+                sock.sendall(data)
+                response = self._read_frame(sock)
+            self.ingest_frame(response)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, json.JSONDecodeError):
             return False
+
+    def _relay_to_core(self, message: dict) -> bool:
+        return self._exchange_with_core([message])
+
+    def sync_from_core(self) -> bool:
+        """One background-sync round: push known messages, ingest reply."""
+        with self._lock:
+            messages = list(self.storage.messages.values())
+        return self._exchange_with_core(messages)
+
+    def start_background_sync(
+            self, interval: float = DEFAULT_SYNC_INTERVAL) -> None:
+        if not self.core_peer or self._sync_thread is not None:
+            return
+        self._stop_sync.clear()
+
+        def loop():
+            while not self._stop_sync.is_set():
+                try:
+                    self.sync_from_core()
+                except Exception:
+                    pass  # one bad round must not kill the sync loop
+                self._stop_sync.wait(max(0.05, interval))
+
+        self._sync_thread = threading.Thread(
+            target=loop, name="gateway-sync", daemon=True)
+        self._sync_thread.start()
+
+    def stop_background_sync(self) -> None:
+        self._stop_sync.set()
+        if self._sync_thread is not None:
+            self._sync_thread.join(timeout=2)
+            self._sync_thread = None
 
     def submit(self, message: object) -> tuple[int, dict]:
         """Verify, store, and relay one signed envelope.
@@ -222,6 +322,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--core-peer", default=None,
                         help="local core node to relay to, host:port")
     parser.add_argument("--rate-limit", type=int, default=DEFAULT_RATE_LIMIT)
+    parser.add_argument("--sync-interval", type=float,
+                        default=DEFAULT_SYNC_INTERVAL,
+                        help="background core sync interval in seconds")
     args = parser.parse_args(argv)
     genesis = load_genesis(args.genesis)
     gateway = Gateway(
@@ -231,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         rate_limit=args.rate_limit,
     )
     server = serve(gateway, args.host, args.port)
+    gateway.start_background_sync(args.sync_interval)
     print(f"gateway listening: http://{args.host}:{server.server_address[1]}")
     print(f"core peer: {gateway.core_peer or '(none)'}", flush=True)
     try:
@@ -238,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nstopping")
     finally:
+        gateway.stop_background_sync()
         server.server_close()
     return 0
 
