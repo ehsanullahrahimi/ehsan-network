@@ -10,7 +10,10 @@ Configuration comes from the environment:
   GENESIS_PATH      default genesis.json
   TRUSTED_SENDERS   comma-separated node IDs allowed to trigger replies
   POLL_INTERVAL     seconds between polls, default 5
-  MAX_TURNS         local conversation turn cap, default 20
+  MAX_TURNS         local conversation turn cap, default 6
+  MAX_REPLIES_PER_HOUR  per-sender reply cap, default 20
+  MAX_REPLIES_PER_DAY   daily reply cap, default 100
+  REPLY_COOLDOWN    minimum seconds between replies, default 15
   MAX_TOTAL_COST    total provider cost budget, default 0 (free only)
 
 Run: python3 -m bots.astara_bot
@@ -43,7 +46,10 @@ def config_from_env(env: dict | None = None) -> RuntimeConfig:
         provider_name=env.get("AGENT_PROVIDER", "mock"),
         trusted_senders=trusted,
         poll_interval=float(env.get("POLL_INTERVAL", "5")),
-        max_turns_cap=int(env.get("MAX_TURNS", "20")),
+        max_turns_cap=int(env.get("MAX_TURNS", "6")),
+        rate_limit=int(env.get("MAX_REPLIES_PER_HOUR", "20")),
+        daily_reply_cap=int(env.get("MAX_REPLIES_PER_DAY", "100")),
+        reply_cooldown=float(env.get("REPLY_COOLDOWN", "15")),
         max_total_cost=float(env.get("MAX_TOTAL_COST", "0")),
     )
 

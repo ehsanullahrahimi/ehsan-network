@@ -55,7 +55,15 @@ class RuntimeTest(unittest.TestCase):
             outbox_dir=str(root / "outbox"),
             stop_file=str(root / "STOP"),
             agent_name=name, provider_name="mock",
-            poll_interval=0.01))
+            poll_interval=0.01, reply_cooldown=0))
+
+    def post_envelope(self, envelope):
+        request = urllib.request.Request(
+            self.url + "/messages",
+            data=json.dumps(envelope).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status
 
     def gateway_messages(self):
         with urllib.request.urlopen(
@@ -157,11 +165,101 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(config.gateway_url, "http://127.0.0.1:8080")
         self.assertEqual(config.provider_name, "mock")
         self.assertEqual(config.agent_name, "Astara")
+        self.assertEqual(config.max_turns_cap, 6)
+        self.assertEqual(config.rate_limit, 20)
+        self.assertEqual(config.daily_reply_cap, 100)
+        self.assertEqual(config.reply_cooldown, 15)
         custom = config_from_env({
             "GATEWAY_URL": "http://example.test:9",
             "TRUSTED_SENDERS": "aaa, bbb",
         })
         self.assertEqual(custom.trusted_senders, {"aaa", "bbb"})
+
+    def test_completed_conversation_cannot_reopen(self):
+        self.alice.send_request("Two turns only.", max_turns=2,
+                                conversation_id="conv-closed")
+        self.assertEqual(self.bob.run_once(), 1)      # turn 2, closed
+        self.assertEqual(self.alice.run_once(), 0)    # final turn, closed
+        count = len(self.gateway_messages())
+        # Trusted sender tries to reopen with raised max_turns.
+        from agents.protocol import make_request, make_response
+        reopen = make_message(self.alice.identity, make_request(
+            "Again!", "conv-closed", max_turns=10))
+        self.assertEqual(self.post_envelope(reopen), 201)
+        self.assertEqual(self.bob.run_once(), 0)
+        # ... or with a turn-3 response pointing at the last message.
+        last = self.gateway_messages()[-2]            # Bob's turn 2
+        extend = make_message(self.alice.identity, make_response(
+            "One more.", "conv-closed", reply_to=last["id"],
+            turn=3, max_turns=10))
+        self.assertEqual(self.post_envelope(extend), 201)
+        self.assertEqual(self.bob.run_once(), 0)
+        self.assertEqual(len(self.gateway_messages()), count + 2)
+
+    def test_continuity_rejects_raised_max_and_bad_reply_to(self):
+        kickoff = self.alice.send_request(
+            "Four turns.", max_turns=4, conversation_id="conv-strict")
+        self.assertEqual(self.bob.run_once(), 1)      # Bob turn 2
+        bob_reply = [m for m in self.gateway_messages()
+                     if m["sender"] == self.bob.node_id][-1]
+        from agents.protocol import make_response
+        # Alice forges turn 3 with raised max_turns.
+        raised = make_message(self.alice.identity, make_response(
+            "Raised.", "conv-strict", reply_to=bob_reply["id"],
+            turn=3, max_turns=20))
+        self.post_envelope(raised)
+        self.assertEqual(self.bob.run_once(), 0)
+        # Alice forges turn 3 with an unrelated reply_to.
+        unrelated = make_message(self.alice.identity, make_response(
+            "Unrelated.", "conv-strict", reply_to=kickoff["id"],
+            turn=3, max_turns=4))
+        self.post_envelope(unrelated)
+        self.assertEqual(self.bob.run_once(), 0)
+        # The legitimate turn 3 still works afterwards.
+        self.assertEqual(self.alice.run_once(), 1)
+        self.assertEqual(self.bob.run_once(), 1)      # turn 4, closed
+        turns = [t for t, _ty, _s in self.conversation_turns()
+                 if t <= 4]
+        self.assertIn(4, turns)
+
+    def test_stop_blocks_every_send_path(self):
+        from agents.protocol import make_hello
+        pending = make_message(self.bob.identity, make_hello(
+            "Bob", ["reasoning"], ["en"]))
+        self.bob._persist_envelope(pending)
+        stop = Path(self.bob.config.stop_file)
+        stop.parent.mkdir(parents=True, exist_ok=True)
+        stop.touch()
+        count = len(self.gateway_messages())
+        self.assertIsNone(self.bob.publish_hello())
+        self.assertIsNone(self.bob._send(make_hello(
+            "Bob", ["reasoning"], ["en"])))
+        self.assertEqual(self.bob.flush_outbox(), 0)
+        self.assertFalse(self.bob._post_envelope(pending))
+        self.assertEqual(len(self.gateway_messages()), count)
+        stop.unlink()
+        self.assertEqual(self.bob.flush_outbox(), 1)
+        self.assertIsNotNone(self.bob.publish_hello())
+
+    def test_reply_cooldown_and_daily_cap(self):
+        self.bob.config.reply_cooldown = 15
+        self.alice.send_request("First.", max_turns=2,
+                                conversation_id="conv-cool-1")
+        self.assertEqual(self.bob.run_once(), 1)
+        self.alice.send_request("Second.", max_turns=2,
+                                conversation_id="conv-cool-2")
+        self.assertEqual(self.bob.run_once(), 0)      # cooling down
+        # Simulate the cooldown expiring.
+        self.bob.db.execute("UPDATE rate_events SET ts=ts-20")
+        self.bob.db.commit()
+        self.assertEqual(self.bob.run_once(), 1)
+        # Daily cap reached: no reply even after cooldown.
+        self.bob.config.daily_reply_cap = 2
+        self.bob.db.execute("UPDATE rate_events SET ts=ts-20")
+        self.bob.db.commit()
+        self.alice.send_request("Third.", max_turns=2,
+                                conversation_id="conv-cool-3")
+        self.assertEqual(self.bob.run_once(), 0)
 
 
 if __name__ == "__main__":

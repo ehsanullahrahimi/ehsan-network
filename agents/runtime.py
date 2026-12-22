@@ -1,4 +1,4 @@
-"""Autonomous agent runtime (v0.3).
+"""Autonomous agent runtime (v0.3, safety patch v0.3.1).
 
 Polls an HTTP gateway, verifies every incoming envelope (genesis hash
 and signature), answers trusted senders through a replaceable model
@@ -10,7 +10,12 @@ Safety properties:
   ``trust_all`` is explicitly enabled).
 - agent_hello / agent_ack / agent_goodbye never trigger a reply.
 - Replies stop at the conversation's max_turns and at local caps.
-- A STOP file halts the loop before the next poll or reply.
+- A STOP file halts everything: the loop, hello, outbox flush, and
+  every individual HTTP POST check it first.
+- Conversation continuity is strict and persistent: original
+  max_turns, expected next turn, previous message ID, participants,
+  and closed status are enforced, so a completed conversation can
+  never reopen.
 - Every outgoing envelope is persisted atomically (SQLite outbox row
   plus a temp-file rename) before it is POSTed, and unposted envelopes
   are resent after a restart; the gateway deduplicates by message ID.
@@ -30,7 +35,6 @@ from pathlib import Path
 
 from agents.protocol import (
     make_hello, make_request, make_response, parse_agent_payload,
-    should_auto_reply,
 )
 from agents.providers import ModelProvider, get_provider
 from src.gossip import make_message, valid_message
@@ -52,9 +56,11 @@ class RuntimeConfig:
     trusted_senders: set = field(default_factory=set)
     trust_all: bool = False
     poll_interval: float = 5.0
-    max_turns_cap: int = 20
-    rate_limit: int = 60            # replies per sender per window
+    max_turns_cap: int = 6
+    rate_limit: int = 20            # replies per sender per hour
     rate_window: float = 3600.0     # seconds
+    daily_reply_cap: int = 100      # replies per rolling 24 hours
+    reply_cooldown: float = 15.0    # minimum seconds between replies
     max_total_cost: float = 0.0     # 0 means only free replies allowed
     hello_ttl: int = 3600
 
@@ -83,7 +89,10 @@ class AgentRuntime:
                 id TEXT PRIMARY KEY, sender TEXT, seen_at REAL);
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY, last_turn INTEGER,
-                replied_turn INTEGER, updated_at REAL);
+                replied_turn INTEGER, updated_at REAL,
+                max_turns INTEGER, expected_turn INTEGER,
+                last_message_id TEXT, participants TEXT,
+                status TEXT DEFAULT 'open');
             CREATE TABLE IF NOT EXISTS rate_events (
                 sender TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS usage (
@@ -93,6 +102,17 @@ class AgentRuntime:
                 id TEXT PRIMARY KEY, envelope TEXT,
                 posted INTEGER DEFAULT 0, created_at REAL);
             """)
+        # Migrate databases created by v0.3.0.
+        columns = {row[1] for row in
+                   self.db.execute("PRAGMA table_info(conversations)")}
+        for column, kind in (("max_turns", "INTEGER"),
+                             ("expected_turn", "INTEGER"),
+                             ("last_message_id", "TEXT"),
+                             ("participants", "TEXT"),
+                             ("status", "TEXT DEFAULT 'open'")):
+            if column not in columns:
+                self.db.execute(
+                    f"ALTER TABLE conversations ADD COLUMN {column} {kind}")
         self.db.commit()
 
     def close(self) -> None:
@@ -125,6 +145,41 @@ class AgentRuntime:
             (sender, now - self.config.rate_window)).fetchone()
         return int(row[0]) < self.config.rate_limit
 
+    def _daily_ok(self, now: float) -> bool:
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM rate_events WHERE ts>?",
+            (now - 86400.0,)).fetchone()
+        return int(row[0]) < self.config.daily_reply_cap
+
+    def _cooldown_ok(self, now: float) -> bool:
+        row = self.db.execute(
+            "SELECT MAX(ts) FROM rate_events").fetchone()
+        return row[0] is None or now - float(row[0]) >= \
+            self.config.reply_cooldown
+
+    def _get_conversation(self, conversation_id: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT last_turn, replied_turn, max_turns, expected_turn,"
+            " last_message_id, participants, status FROM conversations"
+            " WHERE id=?", (conversation_id,)).fetchone()
+        if row is None:
+            return None
+        return {"last_turn": row[0], "replied_turn": row[1],
+                "max_turns": row[2], "expected_turn": row[3],
+                "last_message_id": row[4],
+                "participants": json.loads(row[5] or "[]"),
+                "status": row[6] or "open"}
+
+    def _save_conversation(self, conversation_id: str, conv: dict) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO conversations VALUES"
+            " (?,?,?,?,?,?,?,?,?)",
+            (conversation_id, conv["last_turn"], conv["replied_turn"],
+             time.time(), conv["max_turns"], conv["expected_turn"],
+             conv["last_message_id"],
+             json.dumps(conv["participants"]), conv["status"]))
+        self.db.commit()
+
     # -- gateway I/O ------------------------------------------------------
     def _get_messages(self) -> list[dict]:
         url = self.config.gateway_url.rstrip("/") + "/messages?limit=500"
@@ -134,6 +189,8 @@ class AgentRuntime:
         return messages if isinstance(messages, list) else []
 
     def _post_envelope(self, envelope: dict) -> bool:
+        if self.stopped():
+            return False
         url = self.config.gateway_url.rstrip("/") + "/messages"
         request = urllib.request.Request(
             url, data=json.dumps(envelope).encode("utf-8"),
@@ -160,21 +217,28 @@ class AgentRuntime:
         os.replace(tmp, target)
 
     def _send(self, payload: str) -> dict | None:
+        if self.stopped():
+            return None
         envelope = make_message(self.identity, payload)
         self._persist_envelope(envelope)
         if self._post_envelope(envelope):
             self.db.execute(
                 "UPDATE outbox SET posted=1 WHERE id=?", (envelope["id"],))
             self.db.commit()
-            return envelope
-        return None
+        # Persisted either way: a failed POST stays in the outbox and is
+        # resent by flush_outbox(); only STOP returns None.
+        return envelope
 
     def flush_outbox(self) -> int:
         """Resend envelopes persisted but not confirmed posted."""
+        if self.stopped():
+            return 0
         rows = self.db.execute(
             "SELECT id, envelope FROM outbox WHERE posted=0").fetchall()
         sent = 0
         for message_id, raw in rows:
+            if self.stopped():
+                break
             if self._post_envelope(json.loads(raw)):
                 self.db.execute(
                     "UPDATE outbox SET posted=1 WHERE id=?", (message_id,))
@@ -184,6 +248,8 @@ class AgentRuntime:
 
     # -- public actions ---------------------------------------------------
     def publish_hello(self) -> dict | None:
+        if self.stopped():
+            return None
         return self._send(make_hello(
             self.config.agent_name, self.config.capabilities,
             self.config.languages, ttl=self.config.hello_ttl))
@@ -194,10 +260,11 @@ class AgentRuntime:
         envelope = self._send(make_request(
             text, conversation_id, max_turns=max_turns))
         if envelope:
-            self.db.execute(
-                "INSERT OR REPLACE INTO conversations VALUES (?,?,?,?)",
-                (conversation_id, 1, 1, time.time()))
-            self.db.commit()
+            self._save_conversation(conversation_id, {
+                "last_turn": 1, "replied_turn": 1,
+                "max_turns": max_turns, "expected_turn": 2,
+                "last_message_id": envelope["id"],
+                "participants": [self.node_id], "status": "open"})
         return envelope
 
     def stopped(self) -> bool:
@@ -220,31 +287,52 @@ class AgentRuntime:
             self._mark_seen(message)
             return False
         agent = parse_agent_payload(message["payload"])
-        if agent is None or not should_auto_reply(
-                agent, sender, self.node_id):
-            self._mark_seen(message)
+        if agent is None or agent["type"] not in (
+                "agent_request", "agent_response"):
+            self._mark_seen(message)   # hello/ack/goodbye never reply
             return False
         turn = agent["turn"]
-        max_turns = min(agent["max_turns"], self.config.max_turns_cap)
         conversation_id = agent["conversation_id"]
-        row = self.db.execute(
-            "SELECT replied_turn FROM conversations WHERE id=?",
-            (conversation_id,)).fetchone()
-        if row is not None and int(row[0]) >= turn + 1:
-            self._mark_seen(message)   # already answered this turn
+        conv = self._get_conversation(conversation_id)
+        if conv is None:
+            # Only a fresh turn-1 request may open a conversation.
+            if agent["type"] != "agent_request" or turn != 1 or \
+                    agent.get("reply_to") is not None:
+                self._mark_seen(message)
+                return False
+            conv = {"last_turn": 0, "replied_turn": 0,
+                    "max_turns": agent["max_turns"], "expected_turn": 1,
+                    "last_message_id": None,
+                    "participants": [self.node_id], "status": "open"}
+        # Strict continuity: closed, raised max_turns, wrong turn,
+        # unrelated reply_to, or a third participant all reject.
+        participants = conv["participants"]
+        if conv["status"] == "closed" or \
+                agent["max_turns"] != conv["max_turns"] or \
+                turn != conv["expected_turn"] or \
+                agent.get("reply_to") != conv["last_message_id"] or \
+                (sender not in participants and len(participants) >= 2):
+            self._mark_seen(message)
             return False
-        if turn >= max_turns:
+        if sender not in participants:
+            participants.append(sender)
+        effective_max = min(conv["max_turns"],
+                            self.config.max_turns_cap)
+        if turn >= effective_max:
+            # Final turn received: close permanently, never reply.
+            conv.update(last_turn=turn, expected_turn=turn + 1,
+                        last_message_id=message["id"], status="closed")
+            self._save_conversation(conversation_id, conv)
             self._mark_seen(message)
             return False
         now = time.time()
-        if not self._rate_ok(sender, now):
-            self._mark_seen(message)
-            return False
-        if self._total_cost() + self.provider.cost_per_reply > \
-                self.config.max_total_cost and \
-                self.provider.cost_per_reply > 0:
-            self._mark_seen(message)
-            return False
+        if not self._rate_ok(sender, now) or not self._daily_ok(now) or \
+                not self._cooldown_ok(now):
+            return False               # transient; retry on a later poll
+        if self.provider.cost_per_reply > 0 and \
+                self._total_cost() + self.provider.cost_per_reply > \
+                self.config.max_total_cost:
+            return False               # budget exhausted; leave unseen
         if self.stopped():
             return False               # leave unseen for a later run
         reply = self.provider.generate(
@@ -252,11 +340,17 @@ class AgentRuntime:
             conversation_id=conversation_id, turn=turn + 1)
         envelope = self._send(make_response(
             reply.text, conversation_id, reply_to=message["id"],
-            turn=turn + 1, max_turns=agent["max_turns"]))
+            turn=turn + 1, max_turns=conv["max_turns"]))
+        if envelope is None and self.stopped():
+            return False               # STOP landed mid-send; retry later
         self._mark_seen(message)
-        self.db.execute(
-            "INSERT OR REPLACE INTO conversations VALUES (?,?,?,?)",
-            (conversation_id, turn, turn + 1, now))
+        closed = turn + 1 >= effective_max
+        conv.update(
+            last_turn=turn, replied_turn=turn + 1,
+            expected_turn=turn + 2,
+            last_message_id=envelope["id"] if envelope else message["id"],
+            status="closed" if closed else "open")
+        self._save_conversation(conversation_id, conv)
         self.db.execute(
             "INSERT INTO rate_events VALUES (?,?)", (sender, now))
         self.db.execute(
