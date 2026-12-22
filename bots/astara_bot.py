@@ -10,6 +10,7 @@ Configuration comes from the environment:
   GENESIS_PATH      default genesis.json
   TRUSTED_SENDERS   comma-separated node IDs allowed to trigger replies
   POLL_INTERVAL     seconds between polls, default 5
+  POLL_PAGE_SIZE    messages per gateway page, default 50
   MAX_TURNS         local conversation turn cap, default 6
   MAX_REPLIES_PER_HOUR  per-sender reply cap, default 20
   MAX_REPLIES_PER_DAY   daily reply cap, default 100
@@ -46,6 +47,7 @@ def config_from_env(env: dict | None = None) -> RuntimeConfig:
         provider_name=env.get("AGENT_PROVIDER", "mock"),
         trusted_senders=trusted,
         poll_interval=float(env.get("POLL_INTERVAL", "5")),
+        poll_page_size=int(env.get("POLL_PAGE_SIZE", "50")),
         max_turns_cap=int(env.get("MAX_TURNS", "6")),
         rate_limit=int(env.get("MAX_REPLIES_PER_HOUR", "20")),
         daily_reply_cap=int(env.get("MAX_REPLIES_PER_DAY", "100")),

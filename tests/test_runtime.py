@@ -261,6 +261,53 @@ class RuntimeTest(unittest.TestCase):
                                 conversation_id="conv-cool-3")
         self.assertEqual(self.bob.run_once(), 0)
 
+    def test_incremental_cursor_pagination(self):
+        # Seed the gateway with more messages than one page holds.
+        stranger = Identity(bytes([5]) * 32, GENESIS_HASH)
+        seeded = []
+        for index in range(35):
+            message = make_message(stranger, f"seed {index}")
+            self.gateway.storage.add_message(message)
+            seeded.append(message["id"])
+        self.gateway.storage.save()
+        self.bob.config.poll_page_size = 10
+        self.assertEqual(self.bob.run_once(), 0)
+        # Cursor advanced to the last seeded message, across pages.
+        self.assertEqual(self.bob._cursor(), seeded[-1])
+        # Next cycle is incremental: one small page, no rescan.
+        calls = []
+        original = self.bob._fetch_page
+        def counting(cursor):
+            page = original(cursor)
+            calls.append(len(page[0]))
+            return page
+        self.bob._fetch_page = counting
+        self.alice.send_request("Paged hello.", max_turns=2,
+                                conversation_id="conv-paged")
+        self.assertEqual(self.bob.run_once(), 1)
+        self.assertEqual(calls, [1])
+        # Unknown cursor (gateway reset) rescans safely, no re-reply.
+        self.bob._fetch_page = original
+        self.bob._set_cursor("0" * 64)
+        self.assertEqual(self.bob.run_once(), 0)
+
+    def test_send_request_rejects_reused_conversation_id(self):
+        self.alice.send_request("First.", max_turns=2,
+                                conversation_id="conv-reuse")
+        count = len(self.gateway_messages())
+        with self.assertRaises(ValueError):
+            self.alice.send_request("Overwrite open.", max_turns=6,
+                                    conversation_id="conv-reuse")
+        self.assertEqual(len(self.gateway_messages()), count)
+        # Complete it, then reuse of the closed ID is also rejected.
+        self.assertEqual(self.bob.run_once(), 1)
+        self.assertEqual(self.alice.run_once(), 0)
+        count = len(self.gateway_messages())
+        with self.assertRaises(ValueError):
+            self.alice.send_request("Reopen closed.", max_turns=6,
+                                    conversation_id="conv-reuse")
+        self.assertEqual(len(self.gateway_messages()), count)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

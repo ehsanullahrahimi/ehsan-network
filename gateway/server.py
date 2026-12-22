@@ -92,9 +92,11 @@ class Gateway:
                  limit: int = 100) -> tuple[list[dict], str | None]:
         limit = max(1, min(limit, MAX_PAGE_LIMIT))
         with self._lock:
-            ordered = sorted(
-                self.storage.messages.values(),
-                key=lambda m: (m.get("timestamp", 0), m.get("id", "")))
+            # Insertion order, not timestamp order: a cursor must be
+            # monotonic, and a new message sharing a timestamp (or
+            # arriving late via sync) must never sort before a cursor
+            # a client already advanced past.
+            ordered = list(self.storage.messages.values())
         start = 0
         if cursor:
             ids = [m["id"] for m in ordered]

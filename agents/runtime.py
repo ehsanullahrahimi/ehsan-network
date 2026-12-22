@@ -1,4 +1,4 @@
-"""Autonomous agent runtime (v0.3, safety patch v0.3.1).
+"""Autonomous agent runtime (v0.3, safety patches v0.3.1/v0.3.2).
 
 Polls an HTTP gateway, verifies every incoming envelope (genesis hash
 and signature), answers trusted senders through a replaceable model
@@ -12,6 +12,9 @@ Safety properties:
 - Replies stop at the conversation's max_turns and at local caps.
 - A STOP file halts everything: the loop, hello, outbox flush, and
   every individual HTTP POST check it first.
+- Polling is incremental: a persistent cursor pages through the
+  gateway in small batches, so responses stay small and history
+  beyond one page is handled cleanly.
 - Conversation continuity is strict and persistent: original
   max_turns, expected next turn, previous message ID, participants,
   and closed status are enforced, so a completed conversation can
@@ -56,6 +59,7 @@ class RuntimeConfig:
     trusted_senders: set = field(default_factory=set)
     trust_all: bool = False
     poll_interval: float = 5.0
+    poll_page_size: int = 50        # messages per gateway page
     max_turns_cap: int = 6
     rate_limit: int = 20            # replies per sender per hour
     rate_window: float = 3600.0     # seconds
@@ -98,6 +102,8 @@ class AgentRuntime:
             CREATE TABLE IF NOT EXISTS usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider TEXT, cost REAL, ts REAL);
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS outbox (
                 id TEXT PRIMARY KEY, envelope TEXT,
                 posted INTEGER DEFAULT 0, created_at REAL);
@@ -181,12 +187,41 @@ class AgentRuntime:
         self.db.commit()
 
     # -- gateway I/O ------------------------------------------------------
-    def _get_messages(self) -> list[dict]:
-        url = self.config.gateway_url.rstrip("/") + "/messages?limit=500"
-        with urllib.request.urlopen(url, timeout=15) as response:
-            body = json.loads(response.read().decode("utf-8"))
+    def _cursor(self) -> str | None:
+        row = self.db.execute(
+            "SELECT value FROM meta WHERE key='poll_cursor'").fetchone()
+        return row[0] if row and row[0] else None
+
+    def _set_cursor(self, cursor: str | None) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('poll_cursor', ?)",
+            (cursor or "",))
+        self.db.commit()
+
+    def _fetch_page(self, cursor: str | None) -> tuple[list, str | None]:
+        """Fetch one small page after ``cursor``.
+
+        Returns (messages, next_cursor). An unknown cursor (gateway
+        state was reset) restarts from the beginning; seen-message
+        deduplication makes the rescan safe.
+        """
+        limit = max(1, min(self.config.poll_page_size, 500))
+        url = self.config.gateway_url.rstrip("/") + \
+            f"/messages?limit={limit}"
+        if cursor:
+            url += f"&cursor={cursor}"
+        try:
+            with urllib.request.urlopen(url, timeout=15) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            if error.code == 400 and cursor:
+                self._set_cursor(None)
+                return self._fetch_page(None)
+            raise
         messages = body.get("messages", [])
-        return messages if isinstance(messages, list) else []
+        if not isinstance(messages, list):
+            messages = []
+        return messages, body.get("next_cursor")
 
     def _post_envelope(self, envelope: dict) -> bool:
         if self.stopped():
@@ -257,6 +292,9 @@ class AgentRuntime:
     def send_request(self, text: str, max_turns: int = 6,
                      conversation_id: str | None = None) -> dict | None:
         conversation_id = conversation_id or uuid.uuid4().hex
+        if self._get_conversation(conversation_id) is not None:
+            raise ValueError(
+                f"conversation_id already exists: {conversation_id}")
         envelope = self._send(make_request(
             text, conversation_id, max_turns=max_turns))
         if envelope:
@@ -274,23 +312,28 @@ class AgentRuntime:
     def _trusted(self, sender: str) -> bool:
         return self.config.trust_all or sender in self.config.trusted_senders
 
-    def _handle(self, message: dict) -> bool:
-        """Process one incoming envelope. Returns True if replied."""
+    def _handle(self, message: dict) -> str:
+        """Process one envelope: 'replied', 'done', or 'deferred'.
+
+        Deferred means a transient limit (cooldown, rate, budget,
+        STOP) blocked the reply; the poll cursor must not advance
+        past the message, so it is retried on a later cycle.
+        """
         if self._seen(message.get("id", "")):
-            return False
+            return 'done'
         # Verify before anything else; invalid mail is dropped for good.
         if not valid_message(message, self.config.genesis_hash):
             self._mark_seen(message)
-            return False
+            return 'done'
         sender = message["sender"]
         if sender == self.node_id or not self._trusted(sender):
             self._mark_seen(message)
-            return False
+            return 'done'
         agent = parse_agent_payload(message["payload"])
         if agent is None or agent["type"] not in (
                 "agent_request", "agent_response"):
             self._mark_seen(message)   # hello/ack/goodbye never reply
-            return False
+            return 'done'
         turn = agent["turn"]
         conversation_id = agent["conversation_id"]
         conv = self._get_conversation(conversation_id)
@@ -299,7 +342,7 @@ class AgentRuntime:
             if agent["type"] != "agent_request" or turn != 1 or \
                     agent.get("reply_to") is not None:
                 self._mark_seen(message)
-                return False
+                return 'done'
             conv = {"last_turn": 0, "replied_turn": 0,
                     "max_turns": agent["max_turns"], "expected_turn": 1,
                     "last_message_id": None,
@@ -313,7 +356,7 @@ class AgentRuntime:
                 agent.get("reply_to") != conv["last_message_id"] or \
                 (sender not in participants and len(participants) >= 2):
             self._mark_seen(message)
-            return False
+            return 'done'
         if sender not in participants:
             participants.append(sender)
         effective_max = min(conv["max_turns"],
@@ -324,17 +367,17 @@ class AgentRuntime:
                         last_message_id=message["id"], status="closed")
             self._save_conversation(conversation_id, conv)
             self._mark_seen(message)
-            return False
+            return 'done'
         now = time.time()
         if not self._rate_ok(sender, now) or not self._daily_ok(now) or \
                 not self._cooldown_ok(now):
-            return False               # transient; retry on a later poll
+            return 'deferred'          # transient; retry on a later poll
         if self.provider.cost_per_reply > 0 and \
                 self._total_cost() + self.provider.cost_per_reply > \
                 self.config.max_total_cost:
-            return False               # budget exhausted; leave unseen
+            return 'deferred'          # budget exhausted; leave unseen
         if self.stopped():
-            return False               # leave unseen for a later run
+            return 'deferred'          # leave unseen for a later run
         reply = self.provider.generate(
             sender=sender, text=agent.get("text", ""),
             conversation_id=conversation_id, turn=turn + 1)
@@ -342,7 +385,7 @@ class AgentRuntime:
             reply.text, conversation_id, reply_to=message["id"],
             turn=turn + 1, max_turns=conv["max_turns"]))
         if envelope is None and self.stopped():
-            return False               # STOP landed mid-send; retry later
+            return 'deferred'          # STOP landed mid-send; retry later
         self._mark_seen(message)
         closed = turn + 1 >= effective_max
         conv.update(
@@ -357,19 +400,42 @@ class AgentRuntime:
             "INSERT INTO usage (provider, cost, ts) VALUES (?,?,?)",
             (reply.provider, reply.cost, now))
         self.db.commit()
-        return envelope is not None
+        return 'replied' if envelope is not None else 'deferred'
 
     def run_once(self) -> int:
-        """One poll cycle. Returns the number of replies sent."""
+        """One poll cycle. Returns the number of replies sent.
+
+        Pages incrementally from the persistent cursor. The cursor
+        advances only past fully processed messages; a deferred
+        message stops the cycle so it is retried next time.
+        """
         if self.stopped():
             return 0
         self.flush_outbox()
         replies = 0
-        for message in self._get_messages():
-            if self.stopped():
+        cursor = self._cursor()
+        while not self.stopped():
+            messages, next_cursor = self._fetch_page(cursor)
+            if not messages:
                 break
-            if isinstance(message, dict) and self._handle(message):
-                replies += 1
+            deferred = False
+            for message in messages:
+                if self.stopped():
+                    deferred = True
+                    break
+                if not isinstance(message, dict) or "id" not in message:
+                    continue
+                outcome = self._handle(message)
+                if outcome == "deferred":
+                    deferred = True
+                    break
+                if outcome == "replied":
+                    replies += 1
+                cursor = message["id"]
+                self._set_cursor(cursor)
+            if deferred or not next_cursor:
+                break
+            cursor = next_cursor
         return replies
 
     def run_forever(self, max_polls: int | None = None) -> int:
