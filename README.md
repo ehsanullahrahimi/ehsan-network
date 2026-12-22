@@ -27,18 +27,18 @@ logic in v0.1.
 
 ## Quickstart
 
-One-line setup (replace `<repository-url>` with the repository clone URL):
+One-line setup:
 
 Android / Termux:
 
 ```sh
-pkg install -y python git && git clone <repository-url> ehsan-network && cd ehsan-network && sh run.sh
+pkg install -y python git && git clone https://github.com/ehsanullahrahimi/ehsan-network ehsan-network && cd ehsan-network && sh run.sh
 ```
 
 Linux / macOS (Python 3.9+ and Git already installed):
 
 ```sh
-git clone <repository-url> ehsan-network && cd ehsan-network && sh run.sh
+git clone https://github.com/ehsanullahrahimi/ehsan-network ehsan-network && cd ehsan-network && sh run.sh
 ```
 
 Already have the code? Just run it:
