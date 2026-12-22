@@ -7,6 +7,8 @@ private_seed*
 
 # Local node configuration and runtime state
 .ehsan-node/
+.ehsan-agent/
+.ehsan-gateway/
 node.json
 config.local.json
 state.json

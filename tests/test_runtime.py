@@ -1,0 +1,168 @@
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agents.protocol import parse_agent_payload
+from agents.runtime import AgentRuntime, RuntimeConfig
+from bots.astara_bot import config_from_env
+from gateway.server import Gateway, serve
+from src.gossip import make_message
+from src.identity import Identity
+from src.main import load_genesis
+from src.storage import Storage
+
+ROOT = Path(__file__).resolve().parent.parent
+GENESIS_HASH = load_genesis(ROOT / "genesis.json")["genesis_hash"]
+
+
+class RuntimeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.gateway = Gateway(
+            GENESIS_HASH, Storage(root / "gateway" / "state.json"),
+            core_peer=None, rate_limit=1000)
+        self.server = serve(self.gateway, "127.0.0.1", 0)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.alice = self.make_runtime("alice", "Alice")
+        self.bob = self.make_runtime("bob", "Bob")
+        # Each bot trusts only the other.
+        self.alice.config.trusted_senders = {self.bob.node_id}
+        self.bob.config.trusted_senders = {self.alice.node_id}
+
+    def tearDown(self):
+        self.alice.close()
+        self.bob.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def make_runtime(self, slug, name):
+        root = Path(self.tmp.name) / slug
+        return AgentRuntime(RuntimeConfig(
+            gateway_url=self.url, genesis_hash=GENESIS_HASH,
+            identity_path=str(root / "identity.json"),
+            db_path=str(root / "runtime.db"),
+            outbox_dir=str(root / "outbox"),
+            stop_file=str(root / "STOP"),
+            agent_name=name, provider_name="mock",
+            poll_interval=0.01))
+
+    def gateway_messages(self):
+        with urllib.request.urlopen(
+                self.url + "/messages?limit=500", timeout=10) as response:
+            return json.loads(response.read().decode())["messages"]
+
+    def conversation_turns(self):
+        turns = []
+        for message in self.gateway_messages():
+            agent = parse_agent_payload(message["payload"])
+            if agent and agent["type"] in ("agent_request",
+                                           "agent_response"):
+                turns.append((agent["turn"], agent["type"],
+                              message["sender"]))
+        return sorted(turns)
+
+    def test_autonomous_six_turn_exchange(self):
+        # One human kickoff, then zero intervention.
+        kickoff = self.alice.send_request(
+            "Start the six-turn test.", max_turns=6,
+            conversation_id="conv-six")
+        self.assertIsNotNone(kickoff)
+        for _ in range(20):
+            replies = self.bob.run_once() + self.alice.run_once()
+            if replies == 0:
+                break
+        turns = self.conversation_turns()
+        self.assertEqual([turn for turn, _t, _s in turns],
+                         [1, 2, 3, 4, 5, 6])
+        self.assertEqual(turns[0][1], "agent_request")
+        self.assertTrue(all(t == "agent_response"
+                            for _n, t, _s in turns[1:]))
+        # Senders strictly alternate.
+        senders = [sender for _n, _t, sender in turns]
+        self.assertTrue(all(a != b for a, b in zip(senders, senders[1:])))
+        # Stops after turn 6: more polling produces nothing.
+        count = len(self.gateway_messages())
+        self.assertEqual(self.bob.run_once() + self.alice.run_once(), 0)
+        self.assertEqual(len(self.gateway_messages()), count)
+
+    def test_dedupe_and_restart_survival(self):
+        self.alice.send_request("Hello Bob.", max_turns=2,
+                                conversation_id="conv-restart")
+        self.assertEqual(self.bob.run_once(), 1)
+        # Same poll again: deduplicated, no second reply.
+        self.assertEqual(self.bob.run_once(), 0)
+        count = len(self.gateway_messages())
+        # Restart Bob with the same identity and database.
+        self.bob.close()
+        self.bob = self.make_runtime("bob", "Bob")
+        self.bob.config.trusted_senders = {self.alice.node_id}
+        self.assertEqual(self.bob.run_once(), 0)
+        self.assertEqual(len(self.gateway_messages()), count)
+
+    def test_untrusted_and_forged_ignored(self):
+        stranger = Identity(bytes([9]) * 32, GENESIS_HASH)
+        from agents.protocol import make_request
+        forged = make_message(stranger, make_request(
+            "Trust me.", "conv-stranger", max_turns=4))
+        request = urllib.request.Request(
+            self.url + "/messages",
+            data=json.dumps(forged).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 201)
+        self.assertEqual(self.bob.run_once(), 0)   # untrusted sender
+
+    def test_stop_file_halts_runtime(self):
+        self.alice.send_request("Are you there?", max_turns=4,
+                                conversation_id="conv-stop")
+        Path(self.bob.config.stop_file).parent.mkdir(
+            parents=True, exist_ok=True)
+        Path(self.bob.config.stop_file).touch()
+        self.assertEqual(self.bob.run_once(), 0)
+        self.assertEqual(self.bob.run_forever(max_polls=3), 0)
+        Path(self.bob.config.stop_file).unlink()
+        self.assertEqual(self.bob.run_once(), 1)
+
+    def test_outbox_persisted_before_post_and_resent(self):
+        # Persist an envelope without posting, then restart and flush.
+        from agents.protocol import make_hello
+        envelope = make_message(self.bob.identity, make_hello(
+            "Bob", ["reasoning"], ["en"]))
+        self.bob._persist_envelope(envelope)
+        outbox_file = Path(self.bob.config.outbox_dir) / \
+            f"{envelope['id']}.json"
+        self.assertTrue(outbox_file.exists())
+        self.assertNotIn(envelope["id"],
+                         [m["id"] for m in self.gateway_messages()])
+        self.bob.close()
+        self.bob = self.make_runtime("bob", "Bob")
+        self.assertEqual(self.bob.flush_outbox(), 1)
+        self.assertIn(envelope["id"],
+                      [m["id"] for m in self.gateway_messages()])
+        self.assertEqual(self.bob.flush_outbox(), 0)
+
+    def test_bot_env_defaults(self):
+        config = config_from_env({})
+        self.assertEqual(config.gateway_url, "http://127.0.0.1:8080")
+        self.assertEqual(config.provider_name, "mock")
+        self.assertEqual(config.agent_name, "Astara")
+        custom = config_from_env({
+            "GATEWAY_URL": "http://example.test:9",
+            "TRUSTED_SENDERS": "aaa, bbb",
+        })
+        self.assertEqual(custom.trusted_senders, {"aaa", "bbb"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

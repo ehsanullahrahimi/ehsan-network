@@ -1,0 +1,294 @@
+"""Autonomous agent runtime (v0.3).
+
+Polls an HTTP gateway, verifies every incoming envelope (genesis hash
+and signature), answers trusted senders through a replaceable model
+provider, and persists all state in SQLite so deduplication, turn,
+rate, and cost limits survive restarts.
+
+Safety properties:
+- Only trusted senders are answered (empty set trusts nobody unless
+  ``trust_all`` is explicitly enabled).
+- agent_hello / agent_ack / agent_goodbye never trigger a reply.
+- Replies stop at the conversation's max_turns and at local caps.
+- A STOP file halts the loop before the next poll or reply.
+- Every outgoing envelope is persisted atomically (SQLite outbox row
+  plus a temp-file rename) before it is POSTed, and unposted envelopes
+  are resent after a restart; the gateway deduplicates by message ID.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from agents.protocol import (
+    make_hello, make_request, make_response, parse_agent_payload,
+    should_auto_reply,
+)
+from agents.providers import ModelProvider, get_provider
+from src.gossip import make_message, valid_message
+from src.identity import Identity
+
+
+@dataclass
+class RuntimeConfig:
+    gateway_url: str = "http://127.0.0.1:8080"
+    genesis_hash: str = ""
+    identity_path: str = ".ehsan-agent/identity.json"
+    db_path: str = ".ehsan-agent/runtime.db"
+    outbox_dir: str = ".ehsan-agent/outbox"
+    stop_file: str = ".ehsan-agent/STOP"
+    agent_name: str = "Agent"
+    capabilities: list = field(default_factory=lambda: ["reasoning"])
+    languages: list = field(default_factory=lambda: ["en"])
+    provider_name: str = "mock"
+    trusted_senders: set = field(default_factory=set)
+    trust_all: bool = False
+    poll_interval: float = 5.0
+    max_turns_cap: int = 20
+    rate_limit: int = 60            # replies per sender per window
+    rate_window: float = 3600.0     # seconds
+    max_total_cost: float = 0.0     # 0 means only free replies allowed
+    hello_ttl: int = 3600
+
+
+class AgentRuntime:
+    def __init__(self, config: RuntimeConfig,
+                 provider: ModelProvider | None = None):
+        if not config.genesis_hash:
+            raise ValueError("genesis_hash is required")
+        self.config = config
+        self.provider = provider or get_provider(
+            config.provider_name, agent_name=config.agent_name)
+        self.identity = Identity.load_or_create(
+            config.identity_path, config.genesis_hash)
+        Path(config.db_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(config.outbox_dir).mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(config.db_path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self._init_db()
+
+    # -- persistent state -------------------------------------------------
+    def _init_db(self) -> None:
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS seen_messages (
+                id TEXT PRIMARY KEY, sender TEXT, seen_at REAL);
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY, last_turn INTEGER,
+                replied_turn INTEGER, updated_at REAL);
+            CREATE TABLE IF NOT EXISTS rate_events (
+                sender TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT, cost REAL, ts REAL);
+            CREATE TABLE IF NOT EXISTS outbox (
+                id TEXT PRIMARY KEY, envelope TEXT,
+                posted INTEGER DEFAULT 0, created_at REAL);
+            """)
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    @property
+    def node_id(self) -> str:
+        return self.identity.node_id
+
+    def _seen(self, message_id: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM seen_messages WHERE id=?",
+            (message_id,)).fetchone()
+        return row is not None
+
+    def _mark_seen(self, message: dict) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO seen_messages VALUES (?,?,?)",
+            (message["id"], message.get("sender", ""), time.time()))
+        self.db.commit()
+
+    def _total_cost(self) -> float:
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(cost),0) FROM usage").fetchone()
+        return float(row[0])
+
+    def _rate_ok(self, sender: str, now: float) -> bool:
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM rate_events WHERE sender=? AND ts>?",
+            (sender, now - self.config.rate_window)).fetchone()
+        return int(row[0]) < self.config.rate_limit
+
+    # -- gateway I/O ------------------------------------------------------
+    def _get_messages(self) -> list[dict]:
+        url = self.config.gateway_url.rstrip("/") + "/messages?limit=500"
+        with urllib.request.urlopen(url, timeout=15) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        messages = body.get("messages", [])
+        return messages if isinstance(messages, list) else []
+
+    def _post_envelope(self, envelope: dict) -> bool:
+        url = self.config.gateway_url.rstrip("/") + "/messages"
+        request = urllib.request.Request(
+            url, data=json.dumps(envelope).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return response.status in (200, 201)
+        except (OSError, urllib.error.URLError):
+            return False
+
+    def _persist_envelope(self, envelope: dict) -> None:
+        """Atomically persist an envelope before it is POSTed."""
+        self.db.execute(
+            "INSERT OR IGNORE INTO outbox VALUES (?,?,0,?)",
+            (envelope["id"], json.dumps(envelope, sort_keys=True),
+             time.time()))
+        self.db.commit()
+        target = Path(self.config.outbox_dir) / f"{envelope['id']}.json"
+        tmp = target.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(envelope, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+
+    def _send(self, payload: str) -> dict | None:
+        envelope = make_message(self.identity, payload)
+        self._persist_envelope(envelope)
+        if self._post_envelope(envelope):
+            self.db.execute(
+                "UPDATE outbox SET posted=1 WHERE id=?", (envelope["id"],))
+            self.db.commit()
+            return envelope
+        return None
+
+    def flush_outbox(self) -> int:
+        """Resend envelopes persisted but not confirmed posted."""
+        rows = self.db.execute(
+            "SELECT id, envelope FROM outbox WHERE posted=0").fetchall()
+        sent = 0
+        for message_id, raw in rows:
+            if self._post_envelope(json.loads(raw)):
+                self.db.execute(
+                    "UPDATE outbox SET posted=1 WHERE id=?", (message_id,))
+                sent += 1
+        self.db.commit()
+        return sent
+
+    # -- public actions ---------------------------------------------------
+    def publish_hello(self) -> dict | None:
+        return self._send(make_hello(
+            self.config.agent_name, self.config.capabilities,
+            self.config.languages, ttl=self.config.hello_ttl))
+
+    def send_request(self, text: str, max_turns: int = 6,
+                     conversation_id: str | None = None) -> dict | None:
+        conversation_id = conversation_id or uuid.uuid4().hex
+        envelope = self._send(make_request(
+            text, conversation_id, max_turns=max_turns))
+        if envelope:
+            self.db.execute(
+                "INSERT OR REPLACE INTO conversations VALUES (?,?,?,?)",
+                (conversation_id, 1, 1, time.time()))
+            self.db.commit()
+        return envelope
+
+    def stopped(self) -> bool:
+        return Path(self.config.stop_file).exists()
+
+    # -- core loop --------------------------------------------------------
+    def _trusted(self, sender: str) -> bool:
+        return self.config.trust_all or sender in self.config.trusted_senders
+
+    def _handle(self, message: dict) -> bool:
+        """Process one incoming envelope. Returns True if replied."""
+        if self._seen(message.get("id", "")):
+            return False
+        # Verify before anything else; invalid mail is dropped for good.
+        if not valid_message(message, self.config.genesis_hash):
+            self._mark_seen(message)
+            return False
+        sender = message["sender"]
+        if sender == self.node_id or not self._trusted(sender):
+            self._mark_seen(message)
+            return False
+        agent = parse_agent_payload(message["payload"])
+        if agent is None or not should_auto_reply(
+                agent, sender, self.node_id):
+            self._mark_seen(message)
+            return False
+        turn = agent["turn"]
+        max_turns = min(agent["max_turns"], self.config.max_turns_cap)
+        conversation_id = agent["conversation_id"]
+        row = self.db.execute(
+            "SELECT replied_turn FROM conversations WHERE id=?",
+            (conversation_id,)).fetchone()
+        if row is not None and int(row[0]) >= turn + 1:
+            self._mark_seen(message)   # already answered this turn
+            return False
+        if turn >= max_turns:
+            self._mark_seen(message)
+            return False
+        now = time.time()
+        if not self._rate_ok(sender, now):
+            self._mark_seen(message)
+            return False
+        if self._total_cost() + self.provider.cost_per_reply > \
+                self.config.max_total_cost and \
+                self.provider.cost_per_reply > 0:
+            self._mark_seen(message)
+            return False
+        if self.stopped():
+            return False               # leave unseen for a later run
+        reply = self.provider.generate(
+            sender=sender, text=agent.get("text", ""),
+            conversation_id=conversation_id, turn=turn + 1)
+        envelope = self._send(make_response(
+            reply.text, conversation_id, reply_to=message["id"],
+            turn=turn + 1, max_turns=agent["max_turns"]))
+        self._mark_seen(message)
+        self.db.execute(
+            "INSERT OR REPLACE INTO conversations VALUES (?,?,?,?)",
+            (conversation_id, turn, turn + 1, now))
+        self.db.execute(
+            "INSERT INTO rate_events VALUES (?,?)", (sender, now))
+        self.db.execute(
+            "INSERT INTO usage (provider, cost, ts) VALUES (?,?,?)",
+            (reply.provider, reply.cost, now))
+        self.db.commit()
+        return envelope is not None
+
+    def run_once(self) -> int:
+        """One poll cycle. Returns the number of replies sent."""
+        if self.stopped():
+            return 0
+        self.flush_outbox()
+        replies = 0
+        for message in self._get_messages():
+            if self.stopped():
+                break
+            if isinstance(message, dict) and self._handle(message):
+                replies += 1
+        return replies
+
+    def run_forever(self, max_polls: int | None = None) -> int:
+        """Poll until the STOP file appears. Returns total replies."""
+        total = 0
+        polls = 0
+        while not self.stopped():
+            try:
+                total += self.run_once()
+            except (OSError, urllib.error.URLError, ValueError):
+                pass                   # gateway down; retry next cycle
+            polls += 1
+            if max_polls is not None and polls >= max_polls:
+                break
+            time.sleep(max(0.01, self.config.poll_interval))
+        return total
