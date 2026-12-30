@@ -207,11 +207,13 @@ class Gateway:
                     frame["next_cursor"] = page[-1]["id"]
                     _next = frame["next_cursor"]
                     send_more = True
-                if len(canonical_json(frame)) + 1 > MAX_FRAME_BYTES:
+                frame_bytes = len(canonical_json(frame)) + 1
+                if frame_bytes > MAX_FRAME_BYTES:
                     message_id = page[0]["id"] if page else "?"
                     raise ValueError(
                         f"single message {message_id} exceeds hard "
-                        f"frame limit {MAX_FRAME_BYTES} bytes")
+                        f"frame limit: {frame_bytes} > "
+                        f"{MAX_FRAME_BYTES} bytes")
                 data = canonical_json(frame) + b"\n"
                 with socket.create_connection((host, int(port)),
                                               timeout=5) as sock:
@@ -244,7 +246,10 @@ class Gateway:
                         self.storage.save()
                 if response.get("has_more") and not response.get(
                         "messages"):
-                    return False       # core not advancing; avoid loop
+                    self.last_sync_error = (
+                        "gateway sync made no progress: core returned "
+                        "an empty page with has_more=True")
+                    return False
                 if not send_more and not response.get("has_more"):
                     return True
                 with self._lock:

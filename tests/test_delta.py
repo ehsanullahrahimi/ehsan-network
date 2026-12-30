@@ -335,6 +335,70 @@ class DeltaTest(unittest.TestCase):
         self.assertEqual(len(core.messages()), 4)
         self.assertIsNone(gateway.last_sync_error)
 
+    def _empty_has_more_server(self):
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(4)
+        server.settimeout(10)
+        address = f"127.0.0.1:{server.getsockname()[1]}"
+        def loop():
+            try:
+                while True:
+                    conn, _ = server.accept()
+                    with conn:
+                        data = b""
+                        while b"\n" not in data:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                        response = {
+                            "type": "sync_delta_response",
+                            "genesis_hash": GENESIS_HASH,
+                            "node_id": "stuck", "address": address,
+                            "peers": [], "cursor": None, "messages": [],
+                            "next_cursor": None, "has_more": True,
+                        }
+                        conn.sendall(canonical_json(response) + b"\n")
+            except OSError:
+                pass
+        threading.Thread(target=loop, daemon=True).start()
+        return server, address
+
+    def test_empty_has_more_page_sets_sync_error(self):
+        server, address = self._empty_has_more_server()
+        try:
+            node = self.make_node("stuck-core", 18)
+            self.assertFalse(node.sync_with(address))
+            self.assertIsNotNone(node.last_sync_error)
+            self.assertIn("no progress", node.last_sync_error)
+            gateway = Gateway(
+                GENESIS_HASH,
+                Storage(Path(self.tmp.name) / "stuck-gw" / "state.json"),
+                core_peer=address)
+            self.assertFalse(gateway.sync_from_core())
+            self.assertIsNotNone(gateway.last_sync_error)
+            self.assertIn("no progress", gateway.last_sync_error)
+        finally:
+            server.close()
+
+    def test_gateway_oversized_error_reports_actual_bytes(self):
+        gateway = Gateway(
+            GENESIS_HASH,
+            Storage(Path(self.tmp.name) / "huge-gw" / "state.json"),
+            core_peer="127.0.0.1:9")
+        gateway.storage.add_message({
+            "id": "f" * 64, "sender": "aa" * 32,
+            "genesis_hash": GENESIS_HASH, "timestamp": 1700000000,
+            "payload": "x" * (1100 * 1024), "signature": "bb" * 64,
+        })
+        gateway.storage.save()
+        self.assertFalse(gateway.sync_from_core())
+        self.assertIsNotNone(gateway.last_sync_error)
+        self.assertIn("exceeds hard frame limit:", gateway.last_sync_error)
+        self.assertIn("> 1048576 bytes", gateway.last_sync_error)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

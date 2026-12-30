@@ -362,7 +362,10 @@ class GossipNode:
                         self.storage.save()
                 if response.get("has_more") and not response.get(
                         "messages"):
-                    return False       # peer not advancing; avoid loop
+                    self.last_sync_error = (
+                        f"sync with {peer} made no progress: peer "
+                        "returned an empty page with has_more=True")
+                    return False
                 if not send_more and not response.get("has_more"):
                     break
                 with self._lock:

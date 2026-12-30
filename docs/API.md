@@ -42,7 +42,15 @@ message ID.
 
 Body: one signed envelope (below). Responses: `201` stored,
 `200` duplicate, `400` invalid genesis/signature/JSON, `413` body over
-128 KiB, `429` rate limit (per client IP), `502` core relay failed.
+the limit below, `429` rate limit (per client IP), `502` core relay
+failed.
+
+> **HTTP body limit:** `POST /messages` independently enforces
+> `MAX_BODY_BYTES = 128 KiB` on the request body. A maximal Unicode
+> message can exceed that while still being valid on the network;
+> such large messages travel over the TCP gossip transport (delta
+> pages target 256 KiB, hard frame limit 1 MiB), not through the
+> HTTP gateway. Reading them back via `GET /messages` works as usual.
 
 ## Envelope format
 
