@@ -1,8 +1,10 @@
-"""Lightweight TCP gossip.
+"""Lightweight TCP gossip with delta sync (v0.4).
 
-Nodes periodically connect to seeds and known peers and exchange their full
-peer list and message set. v0.1 favours simplicity over bandwidth: there is
-no delta sync, encryption, or peer scoring.
+Nodes periodically connect to seeds and known peers and exchange only
+the messages the other side has not seen, using persistent per-peer
+cursors and bounded pages. The legacy full ``sync`` frame is still
+accepted and answered for compatibility. There is no encryption or
+peer scoring.
 """
 
 from __future__ import annotations
@@ -19,6 +21,10 @@ from .storage import Storage
 
 MAX_FRAME_BYTES = 1024 * 1024
 MAX_PAYLOAD_CHARS = 65536
+DELTA_PAGE_MESSAGES = 50
+DELTA_PAGE_BYTES = 256 * 1024
+# Reserve room for frame fields around the message page.
+_DELTA_OVERHEAD = 4096
 _PEER_RE = re.compile(r"^[A-Za-z0-9._-]+:(\d{1,5})$")
 
 
@@ -200,7 +206,8 @@ class GossipNode:
                 "messages": list(self.storage.messages.values()),
             }
 
-    def _merge(self, frame: dict) -> int:
+    def _merge(self, frame: dict, origin: str | None = None,
+               save: bool = True) -> int:
         """Merge a peer frame. Returns the number of new messages."""
         if frame.get("genesis_hash") != self.identity.genesis_hash:
             return 0
@@ -229,19 +236,92 @@ class GossipNode:
                     if self.storage.add_message(message):
                         new_messages += 1
                         changed = True
-            if changed:
+                        if origin:
+                            self.storage.message_origins[
+                                message["id"]] = origin
+            if changed and save:
                 self.storage.save()
         return new_messages
 
+    def _delta_page(self, cursor: str | None,
+                    peer_key: str | None = None) -> tuple[list, str | None, bool]:
+        with self._lock:
+            return self.storage.messages_after(
+                cursor, DELTA_PAGE_MESSAGES,
+                DELTA_PAGE_BYTES - _DELTA_OVERHEAD,
+                lambda m: len(canonical_json(m)) + 1,
+                exclude_origin=peer_key)
+
+    def _delta_frame(self, frame_type: str, peer_key: str,
+                     send_cursor: str | None) -> tuple[dict, bool]:
+        page, next_cursor, has_more = self._delta_page(send_cursor, peer_key)
+        with self._lock:
+            recv_cursor = self.storage.get_peer_cursor(peer_key, "recv")
+            peers = sorted(self.storage.peers)
+        frame = {
+            "type": frame_type,
+            "genesis_hash": self.identity.genesis_hash,
+            "node_id": self.identity.node_id,
+            "address": self.address,
+            "peers": peers,
+            # Last message we received from the peer (their order).
+            "cursor": recv_cursor,
+            "messages": page,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }
+        return frame, has_more
+
+    def _absorb_delta(self, frame: dict, peer_key: str) -> None:
+        """Merge a delta frame and advance per-peer cursors."""
+        self._merge(frame, origin=peer_key, save=False)
+        with self._lock:
+            changed = False
+            # next_cursor also covers messages the peer excluded
+            # because we sent them originally.
+            next_cursor = frame.get("next_cursor")
+            if isinstance(next_cursor, str):
+                changed = self.storage.set_peer_cursor(
+                    peer_key, "recv", next_cursor) or changed
+            # The peer's cursor tells us what it has received from us.
+            peer_cursor = frame.get("cursor")
+            if isinstance(peer_cursor, str):
+                changed = self.storage.set_peer_cursor(
+                    peer_key, "send", peer_cursor) or changed
+            self.storage.save()
+
     def sync_with(self, peer: str, timeout: float = 5.0) -> bool:
+        """Delta-sync with one peer until both sides are caught up."""
         if not valid_peer(peer) or peer == self.address:
             return False
         try:
-            with socket.create_connection(split_peer(peer), timeout=timeout) as sock:
-                sock.settimeout(timeout)
-                _send_frame(sock, self._snapshot())
-                response = _read_frame(sock)
-            self._merge(response)
+            while True:
+                with self._lock:
+                    send_cursor = self.storage.get_peer_cursor(
+                        peer, "send")
+                frame, send_more = self._delta_frame(
+                    "sync_delta", peer, send_cursor)
+                with socket.create_connection(
+                        split_peer(peer), timeout=timeout) as sock:
+                    sock.settimeout(timeout)
+                    _send_frame(sock, frame)
+                    response = _read_frame(sock)
+                if response.get("type") == "sync":
+                    # Legacy peer answered with a full snapshot.
+                    self._merge(response)
+                    break
+                if response.get("type") != "sync_delta_response":
+                    return False
+                self._absorb_delta(response, peer)
+                with self._lock:
+                    if self.storage.set_peer_cursor(
+                            peer, "send", frame.get("next_cursor")):
+                        self.storage.save()
+                if response.get("has_more") and not response.get(
+                        "messages"):
+                    return False       # peer not advancing; avoid loop
+                if not send_more and not response.get("has_more"):
+                    break
             with self._lock:
                 if self.storage.add_peer(peer):
                     self.storage.save()
@@ -266,8 +346,23 @@ class GossipNode:
             conn.settimeout(5)
             try:
                 frame = _read_frame(conn)
-                self._merge(frame)
-                _send_frame(conn, self._snapshot())
+                if frame.get("type") == "sync_delta":
+                    peer_key = frame.get("address")
+                    if not valid_peer(peer_key):
+                        peer_key = frame.get("node_id") or "unknown"
+                    self._absorb_delta(frame, peer_key)
+                    # Reply with the page after the requester's cursor
+                    # into our store.
+                    requester_cursor = frame.get("cursor")
+                    if not isinstance(requester_cursor, str):
+                        requester_cursor = None
+                    response, _more = self._delta_frame(
+                        "sync_delta_response", peer_key, requester_cursor)
+                    _send_frame(conn, response)
+                else:
+                    # Legacy full sync, answered as before.
+                    self._merge(frame)
+                    _send_frame(conn, self._snapshot())
             except (OSError, TypeError, ValueError, json.JSONDecodeError):
                 return
 

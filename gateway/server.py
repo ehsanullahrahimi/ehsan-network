@@ -19,7 +19,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from agents.registry import AgentRegistry
-from src.gossip import canonical_json, valid_message, valid_peer
+from src.gossip import (
+    DELTA_PAGE_BYTES, DELTA_PAGE_MESSAGES, canonical_json, valid_message,
+    valid_peer,
+)
 from src.main import load_genesis
 from src.storage import Storage
 
@@ -108,7 +111,7 @@ class Gateway:
             else None
         return page, next_cursor
 
-    def ingest_frame(self, frame: object) -> int:
+    def ingest_frame(self, frame: object, origin: str | None = None) -> int:
         """Ingest a core sync frame. Returns the number of new messages.
 
         Genesis and every message signature are verified; duplicates and
@@ -138,6 +141,9 @@ class Gateway:
                     if self.storage.add_message(message):
                         new_messages += 1
                         changed = True
+                        if origin:
+                            self.storage.message_origins[
+                                message["id"]] = origin
             if changed:
                 self.storage.save()
         return new_messages
@@ -162,45 +168,81 @@ class Gateway:
             raise ValueError("frame must be a JSON object")
         return value
 
-    def _exchange_with_core(self, messages: list[dict]) -> bool:
-        """Send messages to the core and ingest its sync response."""
+    def _exchange_with_core(self, messages: list[dict] | None = None) -> bool:
+        """Delta-sync with the core until both sides are caught up.
+
+        Pages are bounded (50 messages / 256 KB); per-peer cursors in
+        gateway storage mean history is never resent. A legacy core
+        answering with a full ``sync`` snapshot is still accepted.
+        """
         if not self.core_peer:
             return True
         host, port = self.core_peer.rsplit(":", 1)
-        frame = {
-            "type": "sync",
-            "genesis_hash": self.genesis_hash,
-            "node_id": "gateway",
-            "address": None,
-            "peers": [],
-            "messages": messages,
-        }
         try:
-            data = canonical_json(frame) + b"\n"
-            if len(data) > MAX_FRAME_BYTES:
-                # Fall back to an empty sync so the return path still
-                # ingests core messages; oversized batches are a known
-                # v0.1 full-exchange limitation.
-                frame["messages"] = []
+            for _round in range(10000):
+                with self._lock:
+                    send_cursor = self.storage.get_peer_cursor(
+                        self.core_peer, "send")
+                    recv_cursor = self.storage.get_peer_cursor(
+                        self.core_peer, "recv")
+                    page, _next, send_more = self.storage.messages_after(
+                        send_cursor, DELTA_PAGE_MESSAGES,
+                        DELTA_PAGE_BYTES - 4096,
+                        lambda m: len(canonical_json(m)) + 1,
+                        exclude_origin=self.core_peer)
+                frame = {
+                    "type": "sync_delta",
+                    "genesis_hash": self.genesis_hash,
+                    "node_id": "gateway",
+                    "address": None,
+                    "peers": [],
+                    "cursor": recv_cursor,
+                    "messages": page,
+                    "next_cursor": _next,
+                    "has_more": send_more,
+                }
                 data = canonical_json(frame) + b"\n"
-            with socket.create_connection((host, int(port)),
-                                          timeout=5) as sock:
-                sock.settimeout(5)
-                sock.sendall(data)
-                response = self._read_frame(sock)
-            self.ingest_frame(response)
-            return True
+                with socket.create_connection((host, int(port)),
+                                              timeout=5) as sock:
+                    sock.settimeout(5)
+                    sock.sendall(data)
+                    response = self._read_frame(sock)
+                self.ingest_frame(response, origin=self.core_peer)
+                if response.get("type") == "sync":
+                    return True        # legacy core snapshot
+                if response.get("type") != "sync_delta_response":
+                    return False
+                with self._lock:
+                    changed = False
+                    if isinstance(response.get("next_cursor"), str):
+                        changed = self.storage.set_peer_cursor(
+                            self.core_peer, "recv",
+                            response["next_cursor"]) or changed
+                    changed = self.storage.set_peer_cursor(
+                        self.core_peer, "send", _next) or changed
+                    if isinstance(response.get("cursor"), str):
+                        changed = self.storage.set_peer_cursor(
+                            self.core_peer, "send",
+                            response["cursor"]) or changed
+                    if changed:
+                        self.storage.save()
+                if response.get("has_more") and not response.get(
+                        "messages"):
+                    return False       # core not advancing; avoid loop
+                if not send_more and not response.get("has_more"):
+                    return True
+            return False
         except (OSError, ValueError, json.JSONDecodeError):
             return False
 
     def _relay_to_core(self, message: dict) -> bool:
+        # The message is already stored; delta sync pushes it (and
+        # anything else the core has not seen) in bounded pages.
         return self._exchange_with_core([message])
 
     def sync_from_core(self) -> bool:
-        """One background-sync round: push known messages, ingest reply."""
-        with self._lock:
-            messages = list(self.storage.messages.values())
-        return self._exchange_with_core(messages)
+        """One background-sync round: delta exchange with the core."""
+        return self._exchange_with_core()
 
     def start_background_sync(
             self, interval: float = DEFAULT_SYNC_INTERVAL) -> None:
