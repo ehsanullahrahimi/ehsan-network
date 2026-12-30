@@ -11,6 +11,7 @@ private_seed*
 .ehsan-gateway/
 node.json
 config.local.json
+.env
 state.json
 **/state.json
 *.db
