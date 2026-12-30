@@ -2,13 +2,16 @@ import json
 import socket
 import sys
 import tempfile
+import threading
+import time
+import urllib.request
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import src.gossip as gossip
-from gateway.server import Gateway
+from gateway.server import Gateway, serve
 from src.gossip import GossipNode, canonical_json
 from src.identity import Identity
 from src.main import load_genesis
@@ -133,6 +136,149 @@ class DeltaTest(unittest.TestCase):
         self.assertEqual(len(gateway.storage.messages), 120)
         cursor = gateway.storage.get_peer_cursor(core.address, "recv")
         self.assertEqual(cursor, core.messages()[-1]["id"])
+
+    def test_storage_reset_recovery_53_of_53(self):
+        # A publishes 53, B syncs (origins point at A), then A loses
+        # its storage but keeps identity and address.
+        import shutil
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        def make_a():
+            node = GossipNode(
+                Identity(bytes([7]) * 32, GENESIS_HASH),
+                Storage(Path(self.tmp.name) / "a" / "state.json"),
+                host="127.0.0.1", port=port, interval=60)
+            node.start()
+            self.nodes.append(node)
+            return node
+        a = make_a()
+        b = self.make_node("b", 8)
+        for index in range(53):
+            a.publish(f"recover {index}")
+        self.assertTrue(b.sync_with(a.address))
+        self.assertEqual(len(b.messages()), 53)
+        old_epoch = a.storage.storage_epoch
+        a.stop()
+        self.nodes.remove(a)
+        shutil.rmtree(Path(self.tmp.name) / "a")
+        a2 = make_a()
+        self.assertNotEqual(a2.storage.storage_epoch, old_epoch)
+        self.assertEqual(len(a2.messages()), 0)
+        self.assertTrue(a2.sync_with(b.address))
+        self.assertEqual(len(a2.messages()), 53)
+
+    def test_legacy_peer_receives_more_than_50(self):
+        # Simulate a v0.3.3 peer: merges each frame, replies with a
+        # full sync snapshot, knows nothing about delta.
+        received = {}
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(16)
+        server.settimeout(10)
+        legacy_address = f"127.0.0.1:{server.getsockname()[1]}"
+        def legacy_loop():
+            try:
+                while len(received) < 53:
+                    conn, _ = server.accept()
+                    with conn:
+                        data = b""
+                        while b"\n" not in data:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                        frame = json.loads(
+                            data.split(b"\n", 1)[0].decode())
+                        for message in frame.get("messages", []):
+                            received[message["id"]] = message
+                        snapshot = {
+                            "type": "sync",
+                            "genesis_hash": GENESIS_HASH,
+                            "node_id": "legacy", "address": legacy_address,
+                            "peers": [],
+                            "messages": list(received.values()),
+                        }
+                        conn.sendall(canonical_json(snapshot) + b"\n")
+            except OSError:
+                pass
+        thread = threading.Thread(target=legacy_loop, daemon=True)
+        thread.start()
+        node = self.make_node("modern", 9)
+        for index in range(53):
+            node.publish(f"legacy {index}")
+        self.assertTrue(node.sync_with(legacy_address))
+        thread.join(timeout=5)
+        server.close()
+        self.assertEqual(len(received), 53)
+
+    def test_unicode_frame_size_boundary(self):
+        source = self.make_node("uni-source", 10)
+        target = self.make_node("uni-target", 11)
+        for index in range(50):
+            source.publish("سلام دنیا 🌍" * 400 + str(index))
+        frames = []
+        original_send = gossip._send_frame
+        def counting_send(sock, value):
+            frames.append(len(canonical_json(value)) + 1)
+            return original_send(sock, value)
+        gossip._send_frame = counting_send
+        try:
+            self.assertTrue(target.sync_with(source.address))
+        finally:
+            gossip._send_frame = original_send
+        self.assertEqual(len(target.messages()), 50)
+        self.assertTrue(frames)
+        self.assertTrue(all(size <= 256 * 1024 for size in frames))
+
+    def test_gateway_cors_headers_and_options(self):
+        gateway = Gateway(
+            GENESIS_HASH,
+            Storage(Path(self.tmp.name) / "cors" / "state.json"),
+            core_peer=None)
+        server = serve(gateway, "127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            request = urllib.request.Request(url + "/messages",
+                                             method="OPTIONS")
+            with urllib.request.urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 204)
+                self.assertEqual(
+                    response.headers["Access-Control-Allow-Origin"], "*")
+                self.assertIn(
+                    "POST",
+                    response.headers["Access-Control-Allow-Methods"])
+            with urllib.request.urlopen(url + "/health",
+                                        timeout=10) as response:
+                self.assertEqual(
+                    response.headers["Access-Control-Allow-Origin"], "*")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_benchmark_1000_signed_messages(self):
+        source = self.make_node("bench-source", 12)
+        target = self.make_node("bench-target", 13)
+        from src.gossip import make_message
+        start = time.time()
+        cpu_start = time.process_time()
+        for index in range(1000):
+            source.storage.add_message(
+                make_message(source.identity, f"bench {index}"))
+        source.storage.save()
+        sign_seconds = time.time() - start
+        start = time.time()
+        self.assertTrue(target.sync_with(source.address))
+        sync_seconds = time.time() - start
+        cpu_seconds = time.process_time() - cpu_start
+        self.assertEqual(len(target.messages()), 1000)
+        print(f"\nbenchmark 1000 signed: sign={sign_seconds:.2f}s "
+              f"sync+verify={sync_seconds:.2f}s cpu={cpu_seconds:.2f}s")
 
 
 if __name__ == "__main__":

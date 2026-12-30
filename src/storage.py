@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -24,7 +25,18 @@ class Storage:
         # Message ID -> peer it was first received from. Delta pages
         # for that peer exclude its own messages (no echo back).
         self.message_origins: dict[str, str] = {}
+        # Random per-store epoch: stable across normal restarts,
+        # different after the store is wiped/recreated. Peers use it
+        # to detect storage loss and reset delta cursors/origins.
+        self.storage_epoch: str = uuid.uuid4().hex
+        self._epoch_is_new = True
+        # O(k) cursor index over insertion order.
+        self._message_ids: list[str] = []
+        self._message_index: dict[str, int] = {}
         self._load()
+        self._rebuild_index()
+        if self._epoch_is_new and self.path.exists():
+            self.save()   # persist epoch for pre-epoch state files
 
     def _load(self) -> None:
         if not self.path.exists():
@@ -43,9 +55,14 @@ class Storage:
                     self.peer_cursors[peer] = {
                         "recv": value.get("recv"),
                         "send": value.get("send"),
+                        "epoch": value.get("epoch"),
                     }
                 elif isinstance(value, str):
                     self.peer_cursors[peer] = {"recv": value, "send": None}
+        epoch = data.get("storage_epoch")
+        if isinstance(epoch, str) and epoch:
+            self.storage_epoch = epoch
+            self._epoch_is_new = False
         origins = data.get("message_origins", {})
         if isinstance(origins, dict):
             self.message_origins = {
@@ -62,6 +79,7 @@ class Storage:
             "seen_message_ids": sorted(self.seen_message_ids),
             "peer_cursors": self.peer_cursors,
             "message_origins": self.message_origins,
+            "storage_epoch": self.storage_epoch,
         }
         fd, tmp_name = tempfile.mkstemp(
             dir=str(self.path.parent), prefix=".state-", suffix=".tmp"
@@ -80,6 +98,12 @@ class Storage:
                 pass
             raise
 
+    def _rebuild_index(self) -> None:
+        self._message_ids = list(self.messages)
+        self._message_index = {
+            message_id: index
+            for index, message_id in enumerate(self._message_ids)}
+
     def add_peer(self, peer: str) -> bool:
         if peer in self.peers:
             return False
@@ -92,6 +116,8 @@ class Storage:
             return False
         self.messages[message_id] = message
         self.seen_message_ids.add(message_id)
+        self._message_index[message_id] = len(self._message_ids)
+        self._message_ids.append(message_id)
         return True
 
 
@@ -103,7 +129,7 @@ class Storage:
     def set_peer_cursor(self, peer: str, direction: str,
                         cursor: str | None) -> bool:
         entry = self.peer_cursors.setdefault(
-            peer, {"recv": None, "send": None})
+            peer, {"recv": None, "send": None, "epoch": None})
         if entry.get(direction) == cursor:
             return False
         entry[direction] = cursor
@@ -120,12 +146,12 @@ class Storage:
         At least one message is always returned when any remain, so
         a single oversized message cannot stall sync forever.
         """
-        messages = list(self.messages.values())
         start = 0
-        if cursor:
-            ids = [message["id"] for message in messages]
-            if cursor in ids:
-                start = ids.index(cursor) + 1
+        if cursor and cursor in self._message_index:
+            start = self._message_index[cursor] + 1
+        messages = [self.messages[message_id]
+                    for message_id in self._message_ids[start:]]
+        start = 0
         page: list[dict] = []
         total = 0
         index = start
@@ -149,3 +175,30 @@ class Storage:
         next_cursor = messages[scanned - 1]["id"] if scanned > start \
             else cursor
         return page, next_cursor, index < len(messages)
+
+
+    def check_peer_epoch(self, peer: str, epoch: object) -> bool:
+        """Record a peer's storage epoch; reset state if it changed.
+
+        Returns True when a reset happened (peer lost its storage):
+        cursors for the peer are cleared and origin-based exclusion
+        from its previous incarnation is dropped, so the full
+        history can be recovered.
+        """
+        if not isinstance(epoch, str) or not epoch:
+            return False
+        entry = self.peer_cursors.setdefault(
+            peer, {"recv": None, "send": None, "epoch": None})
+        if entry.get("epoch") == epoch:
+            return False
+        reset = entry.get("epoch") is not None
+        entry["epoch"] = epoch
+        if reset:
+            entry["recv"] = None
+            entry["send"] = None
+            self.message_origins = {
+                message_id: origin
+                for message_id, origin in self.message_origins.items()
+                if origin != peer
+            }
+        return reset

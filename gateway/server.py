@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from agents.registry import AgentRegistry
 from src.gossip import (
-    DELTA_PAGE_BYTES, DELTA_PAGE_MESSAGES, canonical_json, valid_message,
+    TARGET_PAGE_BYTES, DELTA_PAGE_MESSAGES, canonical_json, valid_message,
     valid_peer,
 )
 from src.main import load_genesis
@@ -95,21 +95,13 @@ class Gateway:
                  limit: int = 100) -> tuple[list[dict], str | None]:
         limit = max(1, min(limit, MAX_PAGE_LIMIT))
         with self._lock:
-            # Insertion order, not timestamp order: a cursor must be
-            # monotonic, and a new message sharing a timestamp (or
-            # arriving late via sync) must never sort before a cursor
-            # a client already advanced past.
-            ordered = list(self.storage.messages.values())
-        start = 0
-        if cursor:
-            ids = [m["id"] for m in ordered]
-            if cursor not in ids:
+            # O(k) cursor lookup via the storage index; insertion
+            # order keeps cursors monotonic.
+            if cursor and cursor not in self.storage._message_index:
                 raise ValueError("unknown cursor")
-            start = ids.index(cursor) + 1
-        page = ordered[start:start + limit]
-        next_cursor = page[-1]["id"] if page and start + limit < len(ordered) \
-            else None
-        return page, next_cursor
+            page, next_cursor, has_more = self.storage.messages_after(
+                cursor, limit, 1 << 62, lambda m: 0)
+        return page, next_cursor if has_more else None
 
     def ingest_frame(self, frame: object, origin: str | None = None) -> int:
         """Ingest a core sync frame. Returns the number of new messages.
@@ -187,7 +179,7 @@ class Gateway:
                         self.core_peer, "recv")
                     page, _next, send_more = self.storage.messages_after(
                         send_cursor, DELTA_PAGE_MESSAGES,
-                        DELTA_PAGE_BYTES - 4096,
+                        TARGET_PAGE_BYTES - 4096,
                         lambda m: len(canonical_json(m)) + 1,
                         exclude_origin=self.core_peer)
                 frame = {
@@ -195,18 +187,32 @@ class Gateway:
                     "genesis_hash": self.genesis_hash,
                     "node_id": "gateway",
                     "address": None,
+                    "storage_epoch": self.storage.storage_epoch,
                     "peers": [],
                     "cursor": recv_cursor,
                     "messages": page,
                     "next_cursor": _next,
                     "has_more": send_more,
                 }
+                while page and len(canonical_json(frame)) + 1 > \
+                        TARGET_PAGE_BYTES:
+                    page.pop()
+                    frame["has_more"] = True
+                    frame["next_cursor"] = page[-1]["id"] if page \
+                        else send_cursor
+                    _next = frame["next_cursor"]
+                    send_more = True
                 data = canonical_json(frame) + b"\n"
                 with socket.create_connection((host, int(port)),
                                               timeout=5) as sock:
                     sock.settimeout(5)
                     sock.sendall(data)
                     response = self._read_frame(sock)
+                with self._lock:
+                    # Core storage reset: clear stale cursors/origins
+                    # so history is recovered in full.
+                    self.storage.check_peer_epoch(
+                        self.core_peer, response.get("storage_epoch"))
                 self.ingest_frame(response, origin=self.core_peer)
                 if response.get("type") == "sync":
                     return True        # legacy core snapshot
@@ -296,13 +302,27 @@ def make_handler(gateway: Gateway):
         def log_message(self, format, *args):  # keep stdout clean
             pass
 
+        def _cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods",
+                             "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type")
+
         def _send_json(self, status: int, body: dict) -> None:
             data = json.dumps(body, sort_keys=True).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            self._cors_headers()
             self.end_headers()
             self.wfile.write(data)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self):
             parsed = urlparse(self.path)

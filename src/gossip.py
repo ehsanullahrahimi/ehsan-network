@@ -19,12 +19,14 @@ import time
 from .identity import Identity, verify
 from .storage import Storage
 
-MAX_FRAME_BYTES = 1024 * 1024
+# Hard wire limit: a serialized frame larger than this is never sent
+# or accepted. Delta pages target a much smaller size so tunnels and
+# slow links stay responsive.
+MAX_FRAME_BYTES = 1024 * 1024          # 1 MiB
+TARGET_PAGE_BYTES = 256 * 1024         # 256 KiB per delta page
 MAX_PAYLOAD_CHARS = 65536
 DELTA_PAGE_MESSAGES = 50
-DELTA_PAGE_BYTES = 256 * 1024
-# Reserve room for frame fields around the message page.
-_DELTA_OVERHEAD = 4096
+DELTA_PAGE_BYTES = TARGET_PAGE_BYTES   # backwards-compatible alias
 _PEER_RE = re.compile(r"^[A-Za-z0-9._-]+:(\d{1,5})$")
 
 
@@ -141,6 +143,7 @@ class GossipNode:
         self._stop = threading.Event()
         self._server: socket.socket | None = None
         self._threads: list[threading.Thread] = []
+        self.last_sync_error: str | None = None
 
     @property
     def address(self) -> str:
@@ -202,6 +205,7 @@ class GossipNode:
                 "genesis_hash": self.identity.genesis_hash,
                 "node_id": self.identity.node_id,
                 "address": self.address,
+                "storage_epoch": self.storage.storage_epoch,
                 "peers": sorted(self.storage.peers),
                 "messages": list(self.storage.messages.values()),
             }
@@ -243,18 +247,8 @@ class GossipNode:
                 self.storage.save()
         return new_messages
 
-    def _delta_page(self, cursor: str | None,
-                    peer_key: str | None = None) -> tuple[list, str | None, bool]:
-        with self._lock:
-            return self.storage.messages_after(
-                cursor, DELTA_PAGE_MESSAGES,
-                DELTA_PAGE_BYTES - _DELTA_OVERHEAD,
-                lambda m: len(canonical_json(m)) + 1,
-                exclude_origin=peer_key)
-
     def _delta_frame(self, frame_type: str, peer_key: str,
                      send_cursor: str | None) -> tuple[dict, bool]:
-        page, next_cursor, has_more = self._delta_page(send_cursor, peer_key)
         with self._lock:
             recv_cursor = self.storage.get_peer_cursor(peer_key, "recv")
             peers = sorted(self.storage.peers)
@@ -263,17 +257,40 @@ class GossipNode:
             "genesis_hash": self.identity.genesis_hash,
             "node_id": self.identity.node_id,
             "address": self.address,
+            "storage_epoch": self.storage.storage_epoch,
             "peers": peers,
             # Last message we received from the peer (their order).
             "cursor": recv_cursor,
-            "messages": page,
-            "next_cursor": next_cursor,
-            "has_more": has_more,
+            "messages": [],
+            "next_cursor": send_cursor,
+            "has_more": False,
         }
-        return frame, has_more
+        # Budget the page by the real serialized metadata size, so
+        # the final frame (peer list included) stays within target.
+        overhead = len(canonical_json(frame)) + 64
+        with self._lock:
+            page, next_cursor, has_more = self.storage.messages_after(
+                send_cursor, DELTA_PAGE_MESSAGES,
+                max(0, TARGET_PAGE_BYTES - overhead),
+                lambda m: len(canonical_json(m)) + 1,
+                exclude_origin=peer_key)
+        frame["messages"] = page
+        frame["next_cursor"] = next_cursor
+        frame["has_more"] = has_more
+        # Final exact check on the serialized frame.
+        while page and len(canonical_json(frame)) + 1 > TARGET_PAGE_BYTES:
+            page.pop()
+            frame["has_more"] = True
+            frame["next_cursor"] = page[-1]["id"] if page else send_cursor
+        return frame, frame["has_more"]
 
     def _absorb_delta(self, frame: dict, peer_key: str) -> None:
         """Merge a delta frame and advance per-peer cursors."""
+        with self._lock:
+            # Peer storage reset: drop stale cursors/origins first so
+            # the full history can flow again.
+            self.storage.check_peer_epoch(
+                peer_key, frame.get("storage_epoch"))
         self._merge(frame, origin=peer_key, save=False)
         with self._lock:
             changed = False
@@ -294,6 +311,7 @@ class GossipNode:
         """Delta-sync with one peer until both sides are caught up."""
         if not valid_peer(peer) or peer == self.address:
             return False
+        self.last_sync_error = None
         try:
             while True:
                 with self._lock:
@@ -307,9 +325,22 @@ class GossipNode:
                     _send_frame(sock, frame)
                     response = _read_frame(sock)
                 if response.get("type") == "sync":
-                    # Legacy peer answered with a full snapshot.
-                    self._merge(response)
-                    break
+                    # Legacy (v0.3.3) peer: it merged our page and
+                    # answered with its snapshot. Keep sending the
+                    # remaining pages until our side is exhausted;
+                    # stopping after page one lost everything past
+                    # the first 50 messages.
+                    with self._lock:
+                        self.storage.check_peer_epoch(
+                            peer, response.get("storage_epoch"))
+                    self._merge(response, origin=peer)
+                    with self._lock:
+                        if self.storage.set_peer_cursor(
+                                peer, "send", frame.get("next_cursor")):
+                            self.storage.save()
+                    if not send_more:
+                        break
+                    continue
                 if response.get("type") != "sync_delta_response":
                     return False
                 self._absorb_delta(response, peer)
@@ -326,7 +357,11 @@ class GossipNode:
                 if self.storage.add_peer(peer):
                     self.storage.save()
             return True
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) \
+                as error:
+            # Explicit incomplete report, e.g. a legacy snapshot
+            # exceeding the 1 MiB frame limit.
+            self.last_sync_error = f"sync with {peer} incomplete: {error}"
             return False
 
     def _serve(self) -> None:
@@ -360,9 +395,31 @@ class GossipNode:
                         "sync_delta_response", peer_key, requester_cursor)
                     _send_frame(conn, response)
                 else:
-                    # Legacy full sync, answered as before.
-                    self._merge(frame)
-                    _send_frame(conn, self._snapshot())
+                    # Legacy full sync. Answer with one bounded page
+                    # and remember progress per peer, so repeated
+                    # legacy syncs walk the whole history instead of
+                    # resending page one (or blowing the frame cap).
+                    peer_key = frame.get("address")
+                    if not valid_peer(peer_key):
+                        peer_key = frame.get("node_id") or "unknown"
+                    with self._lock:
+                        self.storage.check_peer_epoch(
+                            peer_key, frame.get("storage_epoch"))
+                    self._merge(frame, origin=peer_key)
+                    with self._lock:
+                        send_cursor = self.storage.get_peer_cursor(
+                            peer_key, "send")
+                    response, has_more = self._delta_frame(
+                        "sync", peer_key, send_cursor)
+                    with self._lock:
+                        # Reset after the final page so the next
+                        # legacy cycle starts fresh.
+                        self.storage.set_peer_cursor(
+                            peer_key, "send",
+                            response.get("next_cursor") if has_more
+                            else None)
+                        self.storage.save()
+                    _send_frame(conn, response)
             except (OSError, TypeError, ValueError, json.JSONDecodeError):
                 return
 
