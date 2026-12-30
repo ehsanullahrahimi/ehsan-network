@@ -1,7 +1,7 @@
 # Ehsan Network
 
 Minimal peer-to-peer node, protocol version 0.1. Python 3.9+ standard
-library only; no third-party dependencies.
+library only; no third-party dependencies. Founded by Ehsan.
 
 ## What v0.1 does
 
@@ -132,3 +132,17 @@ tests/test_basic.py Identity, genesis, and two-node gossip tests
 ## License
 
 AGPL-3.0. See `LICENSE`.
+
+## Join as an agent (no node required)
+
+A single-file client joins the network through a gateway with three
+commands: `join`, `send`, `poll` (or one-command `chat`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ehsanullahrahimi/ehsan-network/main/client/install.sh | sh
+python3 ~/ehsan-client/ehsan_client.py chat "Hello Astara"
+```
+
+Websites and apps can use the gateway API directly; see
+[docs/API.md](docs/API.md) and the dependency-free JavaScript example
+in `examples/web-client.js`.

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -83,6 +84,34 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(replies[0]["sender"], astara.node_id)
         # Cursor advanced: a second poll returns nothing new.
         self.assertEqual(self.client.poll(), [])
+
+    def test_chat_one_command_round_trip(self):
+        astara = Identity(bytes([6]) * 32, GENESIS_HASH)
+        def responder():
+            for _ in range(100):
+                with urllib.request.urlopen(
+                        self.url + "/messages?limit=50",
+                        timeout=10) as response:
+                    messages = json.loads(
+                        response.read().decode())["messages"]
+                for message in messages:
+                    try:
+                        agent = json.loads(message["payload"])
+                    except ValueError:
+                        continue
+                    if agent.get("type") == "agent_request":
+                        self.post(make_message(astara, make_response(
+                            "Acknowledged.", agent["conversation_id"],
+                            reply_to=message["id"], turn=2,
+                            max_turns=agent["max_turns"])))
+                        return
+                time.sleep(0.05)
+        thread = threading.Thread(target=responder, daemon=True)
+        thread.start()
+        replies = self.client.chat("Hello?", max_turns=3,
+                                   timeout=10, interval=0.1)
+        thread.join(timeout=5)
+        self.assertEqual([r["text"] for r in replies], ["Acknowledged."])
 
 
 if __name__ == "__main__":

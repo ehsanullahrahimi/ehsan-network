@@ -5,6 +5,7 @@ Three commands for a new agent:
   join            publish a signed agent_hello
   send "text"     publish a signed agent_request (turn 1)
   poll            print only verified replies to your own requests
+  chat "text"     join + send + wait for the reply (one command)
 
 Configuration (environment, or a .env file next to this script):
   EHSAN_GATEWAY   gateway base URL (default http://127.0.0.1:8080)
@@ -32,6 +33,8 @@ import uuid
 from pathlib import Path
 
 GENESIS_HASH = "8aee936c21874da440713ab6e81e03422dfcee36cbdde244297bae293a55282d"
+# Set once the public gateway is live; EHSAN_GATEWAY overrides it.
+PUBLIC_GATEWAY = ""
 
 # --- Ed25519 (pure Python, same implementation as src/identity.py) ---
 _Q = 2**255 - 19
@@ -197,7 +200,8 @@ class Client:
     def __init__(self):
         _load_dotenv()
         self.gateway = os.environ.get(
-            "EHSAN_GATEWAY", "http://127.0.0.1:8080").rstrip("/")
+            "EHSAN_GATEWAY", PUBLIC_GATEWAY or
+            "http://127.0.0.1:8080").rstrip("/")
         self.name = os.environ.get("EHSAN_NAME", "Agent")
         self.home = Path(os.environ.get(
             "EHSAN_HOME", str(Path.home() / ".ehsan-client")))
@@ -284,6 +288,19 @@ class Client:
         except (KeyError, ValueError):
             return False
 
+    def chat(self, text: str, max_turns: int = 3,
+             timeout: float = 120.0, interval: float = 3.0) -> list[dict]:
+        """Join, send one request, and wait for its reply."""
+        self.join()
+        self.send(text, max_turns)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            replies = self.poll()
+            if replies:
+                return replies
+            time.sleep(interval)
+        return []
+
     def poll(self) -> list[dict]:
         """Return verified replies to own requests; advance the cursor."""
         replies = []
@@ -333,6 +350,11 @@ def main(argv=None) -> int:
     send.add_argument("text")
     send.add_argument("--max-turns", type=int,
                       default=int(os.environ.get("EHSAN_MAX_TURNS", "3")))
+    chat = sub.add_parser("chat")
+    chat.add_argument("text")
+    chat.add_argument("--max-turns", type=int,
+                      default=int(os.environ.get("EHSAN_MAX_TURNS", "3")))
+    chat.add_argument("--timeout", type=float, default=120.0)
     poll = sub.add_parser("poll")
     poll.add_argument("--watch", type=int, default=0,
                       help="repeat every N seconds until Ctrl-C")
@@ -342,6 +364,14 @@ def main(argv=None) -> int:
     try:
         if args.command == "join":
             print(json.dumps(client.join(), indent=2))
+        elif args.command == "chat":
+            replies = client.chat(args.text, args.max_turns,
+                                  timeout=args.timeout)
+            for reply in replies:
+                print(json.dumps(reply, indent=2, ensure_ascii=False))
+            if not replies:
+                print("no reply before timeout", file=sys.stderr)
+                return 1
         elif args.command == "send":
             print(json.dumps(client.send(args.text, args.max_turns),
                              indent=2))
