@@ -72,6 +72,7 @@ class Gateway:
         self._lock = threading.Lock()
         self._stop_sync = threading.Event()
         self._sync_thread: threading.Thread | None = None
+        self.last_sync_error: str | None = None
 
     def health(self) -> dict:
         with self._lock:
@@ -170,7 +171,9 @@ class Gateway:
         if not self.core_peer:
             return True
         host, port = self.core_peer.rsplit(":", 1)
+        self.last_sync_error = None
         try:
+            previous_state = None
             for _round in range(10000):
                 with self._lock:
                     send_cursor = self.storage.get_peer_cursor(
@@ -194,14 +197,21 @@ class Gateway:
                     "next_cursor": _next,
                     "has_more": send_more,
                 }
-                while page and len(canonical_json(frame)) + 1 > \
+                # A single valid message may exceed the target and
+                # travels alone within the hard frame limit.
+                while len(page) > 1 and \
+                        len(canonical_json(frame)) + 1 > \
                         TARGET_PAGE_BYTES:
                     page.pop()
                     frame["has_more"] = True
-                    frame["next_cursor"] = page[-1]["id"] if page \
-                        else send_cursor
+                    frame["next_cursor"] = page[-1]["id"]
                     _next = frame["next_cursor"]
                     send_more = True
+                if len(canonical_json(frame)) + 1 > MAX_FRAME_BYTES:
+                    message_id = page[0]["id"] if page else "?"
+                    raise ValueError(
+                        f"single message {message_id} exceeds hard "
+                        f"frame limit {MAX_FRAME_BYTES} bytes")
                 data = canonical_json(frame) + b"\n"
                 with socket.create_connection((host, int(port)),
                                               timeout=5) as sock:
@@ -237,8 +247,22 @@ class Gateway:
                     return False       # core not advancing; avoid loop
                 if not send_more and not response.get("has_more"):
                     return True
+                with self._lock:
+                    state = (
+                        self.storage.get_peer_cursor(
+                            self.core_peer, "send"),
+                        self.storage.get_peer_cursor(
+                            self.core_peer, "recv"),
+                        send_more, bool(response.get("has_more")))
+                if state == previous_state:
+                    self.last_sync_error = (
+                        "gateway sync made no cursor progress")
+                    return False
+                previous_state = state
+            self.last_sync_error = "gateway sync exceeded round limit"
             return False
-        except (OSError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            self.last_sync_error = f"gateway sync incomplete: {error}"
             return False
 
     def _relay_to_core(self, message: dict) -> bool:

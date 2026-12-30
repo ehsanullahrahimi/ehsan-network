@@ -277,11 +277,22 @@ class GossipNode:
         frame["messages"] = page
         frame["next_cursor"] = next_cursor
         frame["has_more"] = has_more
-        # Final exact check on the serialized frame.
-        while page and len(canonical_json(frame)) + 1 > TARGET_PAGE_BYTES:
+        # Final exact check on the serialized frame. A single valid
+        # message may exceed the 256 KiB target (maximal Unicode
+        # payload) and still travels alone, as long as the whole
+        # frame stays within the 1 MiB hard limit. Shrinking it away
+        # would return an empty page and stall the cursor forever.
+        while len(page) > 1 and \
+                len(canonical_json(frame)) + 1 > TARGET_PAGE_BYTES:
             page.pop()
             frame["has_more"] = True
-            frame["next_cursor"] = page[-1]["id"] if page else send_cursor
+            frame["next_cursor"] = page[-1]["id"]
+        frame_bytes = len(canonical_json(frame)) + 1
+        if frame_bytes > MAX_FRAME_BYTES:
+            message_id = page[0]["id"] if page else "?"
+            raise ValueError(
+                f"single message {message_id} exceeds hard frame "
+                f"limit: {frame_bytes} > {MAX_FRAME_BYTES} bytes")
         return frame, frame["has_more"]
 
     def _absorb_delta(self, frame: dict, peer_key: str) -> None:
@@ -313,6 +324,7 @@ class GossipNode:
             return False
         self.last_sync_error = None
         try:
+            previous_state = None
             while True:
                 with self._lock:
                     send_cursor = self.storage.get_peer_cursor(
@@ -353,6 +365,16 @@ class GossipNode:
                     return False       # peer not advancing; avoid loop
                 if not send_more and not response.get("has_more"):
                     break
+                with self._lock:
+                    state = (
+                        self.storage.get_peer_cursor(peer, "send"),
+                        self.storage.get_peer_cursor(peer, "recv"),
+                        send_more, bool(response.get("has_more")))
+                if state == previous_state:
+                    self.last_sync_error = (
+                        f"sync with {peer} made no cursor progress")
+                    return False
+                previous_state = state
             with self._lock:
                 if self.storage.add_peer(peer):
                     self.storage.save()
@@ -420,7 +442,9 @@ class GossipNode:
                             else None)
                         self.storage.save()
                     _send_frame(conn, response)
-            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            except (OSError, TypeError, ValueError, json.JSONDecodeError) \
+                    as error:
+                self.last_sync_error = f"incoming sync failed: {error}"
                 return
 
     def _loop(self) -> None:

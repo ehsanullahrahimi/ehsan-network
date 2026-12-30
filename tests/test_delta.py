@@ -280,6 +280,61 @@ class DeltaTest(unittest.TestCase):
         print(f"\nbenchmark 1000 signed: sign={sign_seconds:.2f}s "
               f"sync+verify={sync_seconds:.2f}s cpu={cpu_seconds:.2f}s")
 
+    def test_maximal_unicode_message_not_stalled(self):
+        # Maximal valid payload: 65536 four-byte characters serialize
+        # past the 256 KiB target but within the 1 MiB hard limit.
+        big = "\U0001F30D" * 65536
+        a = self.make_node("big-a", 14)
+        b = self.make_node("big-b", 15)
+        frames = []
+        original_send = gossip._send_frame
+        def counting_send(sock, value):
+            frames.append(len(canonical_json(value)) + 1)
+            return original_send(sock, value)
+        gossip._send_frame = counting_send
+        try:
+            # Push direction A -> B, big message then a short one.
+            a.publish(big)
+            a.publish("short after big")
+            self.assertTrue(b.sync_with(a.address))
+            self.assertEqual(len(b.messages()), 2)
+            # Pull direction B -> A with another big + short pair.
+            b.publish(big)
+            b.publish("short reply")
+            self.assertTrue(a.sync_with(b.address))
+            self.assertEqual(len(a.messages()), 4)
+        finally:
+            gossip._send_frame = original_send
+        # A frame really exceeded the target, none exceeded the hard cap.
+        self.assertTrue(any(size > 256 * 1024 for size in frames))
+        self.assertTrue(all(size <= 1024 * 1024 for size in frames))
+        # Cursor fully advanced: another sync transfers nothing new.
+        self.assertTrue(b.sync_with(a.address))
+        self.assertEqual(len(b.messages()), 4)
+        self.assertIsNone(b.last_sync_error)
+
+    def test_gateway_maximal_unicode_both_directions(self):
+        big = "\U0001F30D" * 65536
+        core = self.make_node("big-core", 16)
+        core.publish(big)
+        core.publish("short core")
+        gateway = Gateway(
+            GENESIS_HASH,
+            Storage(Path(self.tmp.name) / "big-gateway" / "state.json"),
+            core_peer=core.address)
+        # Core -> Gateway.
+        self.assertTrue(gateway.sync_from_core())
+        self.assertEqual(len(gateway.storage.messages), 2)
+        # Gateway -> Core: submit a big signed message plus a short one.
+        from src.gossip import make_message
+        sender = Identity(bytes([17]) * 32, GENESIS_HASH)
+        status, _body = gateway.submit(make_message(sender, big))
+        self.assertEqual(status, 201)
+        status, _body = gateway.submit(make_message(sender, "short gw"))
+        self.assertEqual(status, 201)
+        self.assertEqual(len(core.messages()), 4)
+        self.assertIsNone(gateway.last_sync_error)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
