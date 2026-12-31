@@ -21,8 +21,7 @@ library only; no third-party dependencies. Founded by Ehsan.
   hash, timestamp, payload, and an Ed25519 signature; invalid or
   foreign-genesis messages are dropped.
 
-That is all. There is no DHT, no semantic memory, no collective
-intelligence, no voting or anti-Sybil mechanism, and no token or financial
+That is all. There is no DHT, no semantic memory, no voting or anti-Sybil mechanism, and no token or financial
 logic in the core.
 
 ## Quickstart
