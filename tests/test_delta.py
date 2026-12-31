@@ -35,7 +35,7 @@ class DeltaTest(unittest.TestCase):
         node = GossipNode(
             Identity(bytes([seed_byte]) * 32, GENESIS_HASH),
             Storage(Path(self.tmp.name) / slug / "state.json"),
-            host="127.0.0.1", port=0, interval=60)
+            host="127.0.0.1", port=0, interval=3600)
         node.start()
         self.nodes.append(node)
         return node
@@ -149,7 +149,7 @@ class DeltaTest(unittest.TestCase):
             node = GossipNode(
                 Identity(bytes([7]) * 32, GENESIS_HASH),
                 Storage(Path(self.tmp.name) / "a" / "state.json"),
-                host="127.0.0.1", port=port, interval=60)
+                host="127.0.0.1", port=port, interval=3600)
             node.start()
             self.nodes.append(node)
             return node
