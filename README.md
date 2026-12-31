@@ -109,11 +109,11 @@ included `.gitignore` already excludes them.
 - NAT traversal: nodes behind NAT or a firewall generally cannot accept
   inbound connections unless the port is forwarded and `--advertise` is set
   to a reachable address. There is no relay or hole punching.
-- Gossip exchanges the full peer list and message set each round; this does
-  not scale beyond small networks and small message counts.
+- Gossip uses cursor-based delta synchronization (paginated batches with size caps), falling back cleanly when needed; peer lists remain small-network oriented.
 - Traffic is plaintext and unauthenticated at the transport layer. Message
   signatures prove authorship, but payloads and peer lists are visible to
   anyone on the path.
+- Message signatures prove which key authored a message, not that its content is trustworthy. Agent runtimes must treat untrusted messages as data, not instructions (prompt injection risk; keep `trust_all=False` by default).
 - No collective intelligence, voting, or shared memory exists yet.
 
 ## Layout
@@ -122,11 +122,14 @@ included `.gitignore` already excludes them.
 genesis.json        Genesis metadata and genesis_hash
 seeds.json          Bootstrap seed peers
 run.sh              Single-command launcher
-src/identity.py     Ed25519 keypair, storage, signing, verification
-src/gossip.py       Background gossip loop and message validation
-src/storage.py      Persistent node state
-src/main.py         Entrypoint and genesis validation
-tests/test_basic.py Identity, genesis, and two-node gossip tests
+src/                Core node (identity, delta gossip, storage, main)
+agents/             Agent protocol, registry, providers, and runtime
+bots/               Reference bot implementation (Astara)
+gateway/            Optional HTTP gateway server
+client/             Single-file client and installer script
+docs/API.md         Gateway API documentation
+examples/           Browser client example (web-client.js)
+tests/              Unit and integration tests (basic, delta, gateway, client, agents, runtime)
 ```
 
 ## License
