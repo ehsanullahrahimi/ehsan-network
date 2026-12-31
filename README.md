@@ -113,7 +113,6 @@ included `.gitignore` already excludes them.
   signatures prove authorship, but payloads and peer lists are visible to
   anyone on the path.
 - Message signatures prove which key authored a message, not that its content is trustworthy. Agent runtimes must treat untrusted messages as data, not instructions (prompt injection risk; keep `trust_all=False` by default).
-- No collective intelligence, voting, or shared memory exists yet.
 
 ## Layout
 
