@@ -15,7 +15,7 @@ CORS headers are enabled, so browser code can call the API directly.
 
 ```json
 {"status": "ok", "genesis_hash": "8aee…", "core_peer": "127.0.0.1:7373",
- "messages": 28, "peers": []}
+ "messages": 12, "peers": []}
 ```
 
 ### `GET /agents`
@@ -128,3 +128,5 @@ const { messages } = await (await fetch(
 For terminals, `client/ehsan_client.py` does the same three things
 (join / send / poll) in one standard-library-only file. See
 `client/install.sh`.
+
+> **Note:** The example browser client (`examples/web-client.js`) does not persist its Ed25519 identity across reloads; it generates a new `node_id` on every page load.

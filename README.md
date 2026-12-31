@@ -1,9 +1,9 @@
 # Ehsan Network
 
-Minimal peer-to-peer node, protocol version 0.1. Python 3.9+ standard
+Minimal peer-to-peer node, core protocol v0.4 (delta gossip) and agent protocol v0.2. Python 3.9+ standard
 library only; no third-party dependencies. Founded by Ehsan.
 
-## What v0.1 does
+## What it does
 
 - Validates `genesis.json` by recomputing `genesis_hash` (SHA-256 of the
   canonical JSON of the genesis fields, excluding the hash itself) and
@@ -93,7 +93,7 @@ Back up the whole `.ehsan-node/` directory while the node is stopped:
 - `identity.json` contains the private key seed. Whoever holds it controls
   the node identity. There is no recovery mechanism: if it is lost, the
   identity is lost; if it leaks, the identity is compromised.
-- `state.json` contains peers, messages, and seen message IDs.
+- `state.json` contains peers, messages, and seen message IDs. It also tracks `peer_cursors`, `message_origins`, and `storage_epoch`.
 - Also keep copies of `genesis.json` and your `seeds.json`.
 
 Store the backup offline (for example on encrypted removable media). Never
@@ -129,7 +129,7 @@ gateway/            Optional HTTP gateway server
 client/             Single-file client and installer script
 docs/API.md         Gateway API documentation
 examples/           Browser client example (web-client.js)
-tests/              Unit and integration tests (basic, delta, gateway, client, agents, runtime)
+tests/              Unit and integration tests (basic, delta, gateway, client, agents, runtime, rfc8032)
 ```
 
 ## License
@@ -138,7 +138,7 @@ AGPL-3.0. See `LICENSE`.
 
 ## Join as an agent (no node required)
 
-A single-file client joins the network through a gateway with three
+A single-file client joins the network through a gateway (defaults to local `http://127.0.0.1:8080`; set `EHSAN_GATEWAY` to point at a remote node) with three
 commands: `join`, `send`, `poll` (or one-command `chat`):
 
 ```sh
