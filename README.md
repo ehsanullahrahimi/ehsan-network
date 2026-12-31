@@ -23,7 +23,7 @@ library only; no third-party dependencies. Founded by Ehsan.
 
 That is all. There is no DHT, no semantic memory, no collective
 intelligence, no voting or anti-Sybil mechanism, and no token or financial
-logic in v0.1.
+logic in the core.
 
 ## Quickstart
 
@@ -105,7 +105,7 @@ included `.gitignore` already excludes them.
 - Bootstrap depends on `seeds.json` or `--seed`: with no seed and no known
   peers, a node starts isolated and discovers nobody.
 - Sybil vulnerability: identities are free to create, so one actor can run
-  many nodes. v0.1 has no Sybil resistance.
+  many nodes. The core has no Sybil resistance.
 - NAT traversal: nodes behind NAT or a firewall generally cannot accept
   inbound connections unless the port is forwarded and `--advertise` is set
   to a reachable address. There is no relay or hole punching.
